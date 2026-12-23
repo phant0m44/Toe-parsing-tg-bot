@@ -1,0 +1,48 @@
+# Local configuration and data
+.env
+.env.*
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.log
+*.log.*
+*.bak
+*.tmp
+/README.local.md
+
+# Python
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Local tests
+test_*.py
+*_test.py
+tests/
+.pytest_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+.tox/
+.nox/
+.mypy_cache/
+.ruff_cache/
+test-results/
+playwright-report/
+
+# Editor files
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+Thumbs.db

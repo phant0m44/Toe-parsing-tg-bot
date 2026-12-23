@@ -1,21 +1,40 @@
-import telebot
-from telebot import types
-import requests
-import sqlite3
-import time
-import threading
-import schedule
-import logging
-import io
-import sys
-from datetime import datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
-from bs4 import BeautifulSoup
-import re
 import concurrent.futures
-from PIL import Image, ImageDraw, ImageFont
+import io
+import json
+import logging
+import os
+import re
+import sqlite3
+import sys
+import threading
+import time
+from collections import defaultdict
+from datetime import datetime, timedelta
+from pathlib import Path
 
-# Unicode fix for Debian (stdout/stderr encoding)
+import requests
+import telebot
+from dotenv import load_dotenv
+from PIL import Image, ImageDraw, ImageFont
+from telebot import types
+
+import alerts_source
+import delivery
+import official
+import sources
+import toe_refresh
+from schedules import (
+    KYIV_TZ,
+    REFRESH_SECONDS,
+    ScheduleCache,
+    current_status,
+    normalize_code,
+    parse_regional_json,
+    parse_ternopil,
+    upcoming_alert,
+)
+
+# Fixed unicode for Debian (stdout/stderr encoding)
 if sys.stdout.encoding and sys.stdout.encoding.lower() != 'utf-8':
     import codecs
     sys.stdout = codecs.getwriter('utf-8')(sys.stdout.buffer, 'strict')
@@ -31,15 +50,14 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-BOT_TOKEN = "YOUR BOT TOKEN"
+load_dotenv(Path(__file__).with_name(".env"), interpolate=False)
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+if not BOT_TOKEN:
+    raise RuntimeError("Вкажіть BOT_TOKEN у .env або в змінних середовища")
 DB_FILE = "bot_users.db"
-ADMIN_ID = 5292087312 # YOUR TELEGRAM ID
+ADMIN_ID = int(os.getenv("ADMIN_ID") or 0)
 
-# bezsvitla.com.ua base URL
-BEZSVITLA_BASE = "https://bezsvitla.com.ua"
-
-# Ternopil API
-API_BASE = "https://api-poweron.toe.com.ua/api/a_gpv_g"
+API_BASE = toe_refresh.API_BASE
 BASE_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:147.0) Gecko/20100101 Firefox/147.0",
     "Accept": "application/json, text/plain, */*",
@@ -47,58 +65,10 @@ BASE_HEADERS = {
     "Origin": "https://poweron.toe.com.ua"
 }
 
-"""
-TODO:
-1. In cause of the change of groups of power networks, it is necessary to change the keys for the Ternopil region anew...
-2. Optimize parser
-"""
-
-GROUP_CREDS = {
-    "1.1": {"time": "91989283", "key": "OTE5Lzg5MjgvMw=="},
-    "1.2": {"time": "1032101411", "key": "MTAzMi8xMDE0MS8x"},
-    "2.1": {"time": "13615462", "key": "MTM2LzE1NDYvMg=="},
-    "2.2": {"time": "38337572", "key": "MzgzLzM3NTcvMg=="},
-    "3.1": {"time": "212953484219", "key": "MjEyOTUvMzQ4NDIvMTk="},
-    "3.2": {"time": "113", "key": "MS8xLzM="},
-    "4.1": {"time": "10321005821", "key": "MTAzMi8xMDA1OC8yMQ=="},
-    "4.2": {"time": "211294218552", "key": "MjExMjkvNDIxODUvNTI="},
-    "5.1": {"time": "22064405571", "key": "MjIwNjQvNDA1NTcvMQ=="},
-    "5.2": {"time": "22039462178", "key": "MjIwMzkvNDYyMTcvOA=="},
-    "6.1": {"time": "227315422", "key": "MjI3LzMxNTQyLzI="},
-    "6.2": {"time": "21525365701", "key": "MjE1MjUvMzY1NzAvMQ=="}
-}
-
-WEB_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:147.0) Gecko/20100101 Firefox/147.0",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "uk,en;q=0.5",
-}
-
-BEZSVITLA_SLUGS = {
-    "vinnytsia":       "vinnytska-oblast",
-    "volyn":           "volynska-oblast",
-    "dnipro":          "dnipropetrovska-oblast",
-    "zhytomyr":        "zhytomyrska-oblast",
-    "zakarpattia":     "zakarpatska-oblast",
-    "zaporizhzhia":    "zaporizka-oblast",
-    "ivano-frankivsk": "ivano-frankivska-oblast",
-    "kyiv":            "kyivska-oblast",
-    "kirovohrad":      "kirovohradska-oblast",
-    "lviv":            "lvivska-oblast",
-    "mykolaiv":        "mykolaivska-oblast",
-    "odesa":           "odeska-oblast",
-    "poltava":         "poltavska-oblast",
-    "rivne":           "rivnenska-oblast",
-    "sumy":            "sumska-oblast",
-    "ternopil":        "ternopilska-oblast",
-    "kharkiv":         "kharkivska-oblast",
-    "kherson":         "khersonska-oblast",
-    "khmelnytskyi":    "khmelnytska-oblast",
-    "cherkasy":        "cherkaska-oblast",
-    "chernivtsi":      "chernivetska-oblast",
-    "chernihiv":       "chernihivska-oblast",
-    "kyiv-city":       "kyiv",
-}
+GROUP_CREDS = json.loads(os.getenv("TOE_GROUP_CREDS") or "{}")
+GROUP_CREDS.update(toe_refresh.load_saved())
+AUTO_REFRESH = os.getenv("TOE_AUTO_REFRESH", "1") == "1"
+refresh_policy = toe_refresh.RefreshPolicy()
 
 KYIV_CITY_MAX_GROUP = 60
 
@@ -128,16 +98,11 @@ REGIONS_CONFIG = {
     "kyiv-city":       {"name": "🏙️ м. Київ",          "region_id": 26},
 }
 
-try:
-    KYIV_TZ = ZoneInfo("Europe/Kyiv")
-except Exception:
-    KYIV_TZ = timezone.utc
-
 bot = telebot.TeleBot(BOT_TOKEN)
-schedules_cache = {}
-last_sent_alerts = {}
+schedules_cache = ScheduleCache()
 
-# DB helpers
+# Database worker
+
 def init_db():
     try:
         with sqlite3.connect(DB_FILE) as conn:
@@ -154,22 +119,32 @@ def init_db():
                 )
             ''')
             
-            columns_to_add = [
-                ("region", "'ternopil'"),
-                ("username", "NULL"),
-                ("is_active", "1"),
-                ("last_activity", "NULL")
-            ]
-            
-            for col, default in columns_to_add:
-                try:
-                    cursor.execute(f"ALTER TABLE users ADD COLUMN {col} TEXT DEFAULT {default}")
-                except sqlite3.OperationalError:
-                    pass
-            
+            columns = {row[1] for row in cursor.execute("PRAGMA table_info(users)")}
+            for column, definition in (
+                ("region", "TEXT DEFAULT 'ternopil'"),
+                ("username", "TEXT"),
+                ("is_active", "INTEGER DEFAULT 1"),
+                ("last_activity", "TEXT"),
+            ):
+                if column not in columns:
+                    cursor.execute(f"ALTER TABLE users ADD COLUMN {column} {definition}")
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS sent_alerts (
+                    user_id INTEGER, region TEXT, group_id TEXT, event_time INTEGER,
+                    PRIMARY KEY (user_id, region, group_id, event_time)
+                )
+            """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS schedule_versions (
+                    region TEXT, group_id TEXT, day TEXT, user_id INTEGER, version TEXT NOT NULL,
+                    PRIMARY KEY (region, group_id, day, user_id)
+                )
+            """)
+            delivery.init(conn)
             conn.commit()
-    except Exception as e:
+    except sqlite3.Error as e:
         logger.critical(f"Database error: {e}")
+        raise
 
 def db_update_user_activity(user_id, username=None):
     try:
@@ -196,7 +171,7 @@ def db_update_user_activity(user_id, username=None):
                     (user_id, username, now)
                 )
             conn.commit()
-    except Exception as e:
+    except sqlite3.Error as e:
         logger.error(f"Error updating user activity: {e}")
 
 def db_set_region(user_id, region, username=None):
@@ -221,7 +196,7 @@ def db_set_region(user_id, region, username=None):
                     (region, now, user_id)
                 )
             conn.commit()
-    except Exception as e:
+    except sqlite3.Error as e:
         logger.error(f"Error setting region: {e}")
 
 def db_set_group(user_id, group_id, username=None):
@@ -243,7 +218,7 @@ def db_set_group(user_id, group_id, username=None):
                     (user_id, user_id, group_id, user_id, now)
                 )
             conn.commit()
-    except Exception as e:
+    except sqlite3.Error as e:
         logger.error(f"Error setting group: {e}")
 
 def db_get_user(user_id):
@@ -251,7 +226,8 @@ def db_get_user(user_id):
         with sqlite3.connect(DB_FILE) as conn:
             cursor = conn.cursor()
             return cursor.execute("SELECT region, group_id, notifications FROM users WHERE user_id=?", (user_id,)).fetchone()
-    except Exception:
+    except sqlite3.Error:
+        logger.exception("Помилка читання користувача")
         return None
 
 def db_toggle_notification(user_id):
@@ -264,151 +240,220 @@ def db_toggle_notification(user_id):
             cursor.execute("UPDATE users SET notifications=? WHERE user_id=?", (new_status, user_id))
             conn.commit()
             return new_status
-    except Exception:
-        return 1
+    except sqlite3.Error:
+        logger.exception("Помилка зміни налаштувань")
+        return None
 
 def db_get_all_users_with_groups():
     try:
         with sqlite3.connect(DB_FILE) as conn:
             cursor = conn.cursor()
-            return cursor.execute("SELECT user_id, region, group_id FROM users WHERE notifications=1 AND group_id IS NOT NULL").fetchall()
-    except Exception:
+            return cursor.execute("SELECT user_id, region, group_id FROM users WHERE notifications=1 AND is_active=1 AND group_id IS NOT NULL").fetchall()
+    except sqlite3.Error:
+        logger.exception("Помилка читання підписок")
         return []
 
-# Group helpers
+
 def get_groups_for_region(region):
     if region == "kyiv-city":
         return [f"{i}.1" for i in range(1, KYIV_CITY_MAX_GROUP + 1)]
-    else:
-        return [f"{i}.{j}" for i in range(1, 7) for j in range(1, 3)]
+    if region == "chernivtsi":
+        return [str(i) for i in range(1, 13)]
+    if region == "dnipro":
+        return [f"{i}.1" for i in range(1, 19)]
+    groups = [f"{i}.{j}" for i in range(1, 7) for j in (1, 2)]
+    if region == "kherson":
+        groups.insert(6, "3.3")
+    return groups
 
-def _t2m(t_str):
-    h, m = t_str.strip().split(":")
-    return int(h) * 60 + int(m)
 
-# OPTIMIZED Schedule fetchers
-def fetch_and_cache_bezsvitla(region):
-    today = datetime.now(KYIV_TZ)
-    tomorrow = today + timedelta(days=1)
-    today_str = today.strftime("%Y-%m-%d")
-    tomorrow_str = tomorrow.strftime("%Y-%m-%d")
+def supported_groups(region):
+    # Keep old group numbers for existing subscriptions.
+    groups = set(get_groups_for_region(region))
+    if region in ("chernivtsi", "dnipro"):
+        groups.update(f"{i}.{j}" for i in range(1, 7) for j in (1, 2))
+    return groups
 
-    slug = BEZSVITLA_SLUGS.get(region)
-    if not slug:
-        return
 
-    def process_page(url, date_key, date_str):
-        try:
-            r = requests.get(url, headers=WEB_HEADERS, timeout=15)
-            r.raise_for_status()
-            soup = BeautifulSoup(r.text, "html.parser")
-            
-            for card in soup.find_all(class_="card"):
-                header = card.find(class_="card-header")
-                if not header: continue
-                    
-                text = header.get_text(strip=True)
-                m = re.search(r'(\d+\.\d+|\d+)', text)
-                if not m: continue
-                grp = m.group(1)
-                
-                slots = {}
-                for li in card.find_all("li"):
-                    t_text = li.get_text(separator=" ", strip=True)
-                    tm = re.search(r'(\d{2}:\d{2})\s*[–\-]\s*(\d{2}:\d{2})', t_text)
-                    if not tm: continue
-                        
-                    is_on = li.find(class_="icon-on") is not None
-                    code = "0" if is_on else "1"
-                    
-                    cur = _t2m(tm.group(1))
-                    end_m = _t2m(tm.group(2)) if tm.group(2) != "24:00" else 24 * 60
-                    
-                    while cur < end_m:
-                        h, mn = divmod(cur, 60)
-                        slots[f"{h:02}:{mn:02}"] = code
-                        cur += 30
-                
-                if slots:
-                    k = get_cache_key(region, grp)
-                    if k not in schedules_cache:
-                        schedules_cache[k] = {
-                            'today': None, 'today_date': today_str, 
-                            'tomorrow': None, 'tomorrow_date': tomorrow_str
-                        }
-                    schedules_cache[k][date_key] = slots
-        except Exception:
-            pass
-
-    process_page(f"{BEZSVITLA_BASE}/{slug}", 'today', today_str)
-    process_page(f"{BEZSVITLA_BASE}/{slug}/grafik-na-{tomorrow_str}", 'tomorrow', tomorrow_str)
-
-def fetch_ternopil_schedule(group_id):
-    from urllib.parse import quote
-    utc_now = datetime.now(timezone.utc)
-    db = (utc_now + timedelta(days=2)).strftime("%Y-%m-%dT00:00:00+00:00")
-    da = (utc_now - timedelta(days=1)).strftime("%Y-%m-%dT00:00:00+00:00")
-    
-    creds = GROUP_CREDS.get(group_id, GROUP_CREDS["3.1"])
-    url = f"{API_BASE}?before={quote(db)}&after={quote(da)}&group[]={group_id}&time={creds['time']}"
-    
-    headers = BASE_HEADERS.copy()
-    headers["X-debug-key"] = creds["key"]
-    
+def fetch_ternopil_schedule(group_id, today, creds=None):
+    if creds is None:
+        creds = GROUP_CREDS.get(group_id)
+    if not creds or not creds.get("key") or not creds.get("time"):
+        logger.warning("ТОЕ: бракує параметрів групи %s", group_id)
+        return {}
+    params = {
+        "before": f"{today + timedelta(days=2)}T00:00:00+00:00",
+        "after": f"{today - timedelta(days=1)}T00:00:00+00:00",
+        "group[]": group_id,
+        "time": creds["time"],
+    }
     try:
-        r = requests.get(url, headers=headers, timeout=20)
-        if r.status_code == 404: return None
-        r.raise_for_status()
-        
-        items = r.json().get('hydra:member', [])
-        if not items: return None
-            
-        today_str = datetime.now(KYIV_TZ).strftime("%Y-%m-%d")
-        tom_str = (datetime.now(KYIV_TZ) + timedelta(days=1)).strftime("%Y-%m-%d")
-        res = {'today': None, 'today_date': today_str, 'tomorrow': None, 'tomorrow_date': tom_str}
-        
-        for item in items:
-            dg = item.get('dateGraph', '').split('T')[0]
-            times = item['dataJson'].get(group_id, {}).get('times') or list(item['dataJson'].values())[0]['times']
-            
-            if dg == today_str: res['today'] = times
-            elif dg == tom_str: res['tomorrow'] = times
-        return res
-    except Exception:
+        response = requests.get(API_BASE, params=params,
+                                headers={**BASE_HEADERS, "X-debug-key": creds["key"]},
+                                timeout=20, allow_redirects=False)
+        if response.status_code in (401, 403):
+            logger.warning("ТОЕ: запит групи %s відхилено (%s)", group_id, response.status_code)
+            return {}
+        response.raise_for_status()
+        items = response.json()["hydra:member"]
+        result = parse_ternopil(items, group_id, today)
+        if not result:
+            logger.warning("ТОЕ: немає даних з точним номером групи %s за %s або завтра", group_id, today)
+        return result
+    except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError) as exc:
+        logger.warning("ТОЕ: група %s, помилка %s", group_id, type(exc).__name__)
         return None
 
-def prefetch_region_schedules(region):
-    groups = get_groups_for_region(region)
-    missing = [g for g in groups if not schedules_cache.get(get_cache_key(region, g))]
-    
-    if not missing: return
 
-    if region != "ternopil":
-        fetch_and_cache_bezsvitla(region)
-    else:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
-            futures = {executor.submit(fetch_ternopil_schedule, g): g for g in missing}
-            for fut in concurrent.futures.as_completed(futures):
-                g = futures[fut]
-                try:
-                    res = fut.result()
-                    if res: schedules_cache[get_cache_key(region, g)] = res
-                except Exception: pass
+def load_ternopil(groups, today):
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        results = pool.map(lambda g: fetch_ternopil_schedule(g, today), groups)
+        data = dict(zip(groups, results, strict=True))
 
-def get_cache_key(region, group_id):
-    return f"{region}_{group_id}"
+    retry = []
+    for group, days in data.items():
+        creds = GROUP_CREDS.get(group) or {}
+        missing = not creds.get("key") or not creds.get("time")
+        if AUTO_REFRESH and refresh_policy.due(group, days, missing):
+            retry.append(group)
+        if days is None:
+            data[group] = {}
+    if not retry:
+        return data
+
+    try:
+        updates = toe_refresh.refresh(retry, today, fetch_ternopil_schedule)
+        if updates:
+            params = {g: creds for g, (creds, _) in updates.items()}
+            GROUP_CREDS.update(params)
+            for group, (_, days) in updates.items():
+                data[group] = days
+            toe_refresh.save_updates(params)
+            logger.info("ТОЕ: оновлено параметри груп %s", ", ".join(updates))
+    except Exception as exc:
+        logger.warning("ТОЕ: помилка оновлення параметрів (%s)", type(exc).__name__)
+    return data
+
+
+REGIONAL_FILES = {
+    "cherkasy": ("Cherkasyoblenergo", "Cherkasy"),
+    "chernihiv": ("Chernihivoblenergo", "Chernihivoblenergo"),
+    "kharkiv": ("Kharkivoblenerho", "Kharkiv"),
+    "khmelnytskyi": ("Khmelnytskoblenerho", "Khmelnytskoblenerho"),
+    "lviv": ("Lvivoblenerho", "Lviv"),
+    "poltava": ("Poltavaoblenergo", "Poltava"),
+    "ivano-frankivsk": ("Prykarpattiaoblenerho", "Ivano-Frankivsk"),
+    "rivne": ("Rivneoblenergo", "Rivne"),
+    "zakarpattia": ("Zakarpattiaoblenerho", "Uzhhorod"),
+    "zaporizhzhia": ("Zaporizhzhiaoblenergo", "Zaporizhzhia"),
+    "zhytomyr": ("Zhytomyroblenergo", "Zhytomyr"),
+}
+
+
+def fetch_json(repo, filename, slug, groups, today):
+    url = f"https://raw.githubusercontent.com/{repo}/main/data/{filename}.json"
+    try:
+        response = requests.get(url, timeout=10)
+        response.raise_for_status()
+        return parse_regional_json(response.json(), slug, groups, today,
+                                   standard=repo == "uapowerguardkit/outage-data-ua")
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError, IndexError) as exc:
+        logger.warning("Не вдалося отримати графік %s з %s (%s)", slug, repo, type(exc).__name__)
+        return {}
+
+
+def fetch_outage_data(region, groups, today):
+    slug = {"kyiv-city": "kyiv", "kyiv": "kyiv-region"}.get(region, region)
+    return fetch_json("uapowerguardkit/outage-data-ua", slug, slug, groups, today)
+
+
+def schedule_version(slots):
+    return json.dumps(slots, sort_keys=True, separators=(",", ":"))
+
+
+def check_sources(region, data, priorities, today):
+    with sqlite3.connect(DB_FILE) as conn:
+        conn.execute("DELETE FROM schedule_sources WHERE day < ?", (today.isoformat(),))
+        saved = {(group, day): (priority, version) for group, day, priority, version in conn.execute(
+            "SELECT group_id, day, priority, version FROM schedule_sources WHERE region=?", (region,)
+        )}
+        for group, days in data.items():
+            for day, slots in list(days.items()):
+                key = group, day.isoformat()
+                priority = priorities.get((group, day), 2)
+                version = schedule_version(slots)
+                previous = saved.get(key)
+                if previous and previous[0] < priority and slots:
+                    if previous[1] in ("{}", "null"):
+                        days[day] = json.loads(previous[1])
+                        continue
+                    if previous[1] != version:
+                        del days[day]
+                        logger.warning("Резервний графік не збігається: %s %s %s", region, group, day)
+                    continue
+                if previous != (priority, version):
+                    conn.execute("INSERT OR REPLACE INTO schedule_sources VALUES (?,?,?,?,?)",
+                                 (region, *key, priority, version))
+
+
+def load_schedules(region, groups, today):
+    if region not in REGIONS_CONFIG:
+        return {}
+
+    if region == "ternopil":
+        return load_ternopil(groups, today)
+
+    expected = set(get_groups_for_region(region))
+    groups = expected.union(groups)
+    direct = official.complete_days(official.fetch(region, expected, today), expected, today)
+    data = {g: dict(direct.get(g, {})) for g in groups}
+    priorities = {(g, day): -1 for g, days in data.items() for day in days}
+    dates = {today, today + timedelta(days=1)}
+
+    def add_missing(source, priority):
+        for group, days in source.items():
+            for day, slots in days.items():
+                if day not in data[group]:
+                    data[group][day] = slots
+                    priorities[group, day] = priority
+
+    missing = [g for g in groups if not dates.issubset(data[g])]
+    if missing and region != "kherson":
+        if region == "vinnytsia":
+            primary = fetch_json("vn-progr/gpv-voe-vinnytsia", "Vinnytsiaoblenerho", region, missing, today)
+        else:
+            primary = fetch_outage_data(region, missing, today)
+        add_missing(primary, 0)
+
+    missing = [g for g in missing if not dates.issubset(data[g])]
+    if missing and region in REGIONAL_FILES:
+        filename, slug = REGIONAL_FILES[region]
+        add_missing(fetch_json("yaroslav2901/OE_OUTAGE_DATA", filename, slug, missing, today), 1)
+    if region != "dnipro":
+        alerts_source.fill_missing(region, data, today)
+    if region != "kherson":
+        check_sources(region, data, priorities, today)
+    return data
+
 
 def get_cached_schedule(region, group_id):
-    key = get_cache_key(region, group_id)
-    cached = schedules_cache.get(key)
-    
-    if not cached:
-        prefetch_region_schedules(region)
-        cached = schedules_cache.get(key)
-        
-    return cached
+    today = datetime.now(KYIV_TZ).date()
+    if region not in REGIONS_CONFIG or group_id not in supported_groups(region):
+        return None
+    schedules_cache.refresh(region, [group_id], today, load_schedules)
+    # The request may finish after midnight.
+    today = datetime.now(KYIV_TZ).date()
+    tomorrow = today + timedelta(days=1)
+    return {
+        "today": schedules_cache.get(region, group_id, today),
+        "today_date": today.isoformat(),
+        "tomorrow": schedules_cache.get(region, group_id, tomorrow),
+        "tomorrow_date": tomorrow.isoformat(),
+    }
 
-# Chart generator (Pillow)
+
+# Full chart generator using Pillow
+
 def create_bulb_icon(is_on, size=24):
     scale = 4
     full_size = size * scale
@@ -447,7 +492,7 @@ def create_lightning_icon(size=24):
     return img.resize((size, size), Image.Resampling.BICUBIC)
 
 def get_bot_username():
-    return "@ToeElectricity_bot" # bot url
+    return "@ToeElectricity_bot"
 
 def add_diagonal_watermark(image, watermark_text):
     watermark_image = Image.new('RGBA', image.size, (0, 0, 0, 0))
@@ -461,7 +506,7 @@ def add_diagonal_watermark(image, watermark_text):
         try:
             watermark_font = ImageFont.truetype(f, font_size)
             break
-        except IOError:
+        except OSError:
             pass
             
     if watermark_font is None:
@@ -487,7 +532,7 @@ def add_diagonal_watermark(image, watermark_text):
         try:
             small_font = ImageFont.truetype(f, small_font_size)
             break
-        except IOError:
+        except OSError:
             pass
             
     if small_font is None:
@@ -504,10 +549,8 @@ def add_diagonal_watermark(image, watermark_text):
     
     image.alpha_composite(watermark_image)
     
-def generate_general_schedule_chart(region, target_day, date_str):
-    prefetch_region_schedules(region)
+def generate_general_schedule_chart(region, day, schedules):
     groups = get_groups_for_region(region)
-    show_maybe = (region == "ternopil")
 
     row_h = 36          
     bar_h = 22          
@@ -530,7 +573,7 @@ def generate_general_schedule_chart(region, target_day, date_str):
         for f in fonts:
             try:
                 return ImageFont.truetype(f, size)
-            except IOError:
+            except OSError:
                 pass
         return ImageFont.load_default()
         
@@ -542,6 +585,7 @@ def generate_general_schedule_chart(region, target_day, date_str):
     C_ON = "#FCCC44"       
     C_OFF = "#3B425E"      
     C_MAYBE = "#F39C12"
+    C_UNKNOWN = "#DDE1E7"
     C_BG_1 = "#F2F2F2"     
     C_BG_2 = "#FFFFFF"     
     C_GRID = "#D3D3D3"
@@ -549,21 +593,15 @@ def generate_general_schedule_chart(region, target_day, date_str):
     C_SUBTEXT = "#666666"
     
     months = ["січня", "лютого", "березня", "квітня", "травня", "червня", "липня", "серпня", "вересня", "жовтня", "листопада", "грудня"]
-    try:
-        dt = datetime.strptime(date_str, "%Y-%m-%d")
-        date_ua = f"{dt.day} {months[dt.month - 1]} {dt.year}р."
-    except:
-        date_ua = date_str
+    date_ua = f"{day.day} {months[day.month - 1]} {day.year} р."
 
     rname = REGIONS_CONFIG.get(region, {}).get('name', region)
     clean_rname = re.sub(r'[^\w\sа-яА-ЯіІїЇєЄґҐ.-]', '', rname).strip()
 
-    # Title left
     draw.text((15, 15), f"{clean_rname}   {date_ua}", font=font_hdr_bold, fill=C_TEXT)
     draw.text((15, 45), "Розклад відключень на день", font=font_hdr_bold, fill=C_TEXT)
-    draw.text((15, 75), "За даними обленерго", font=font_hdr, fill=C_TEXT)
+    draw.text((15, 75), "Сірий - немає даних, помаранчевий - можливе вимкнення", font=font_hdr, fill=C_TEXT)
 
-    # title right
     bot_title = "СвітлоГрафіки" 
     bot_user = get_bot_username()
     
@@ -596,9 +634,8 @@ def generate_general_schedule_chart(region, target_day, date_str):
         y0_bar = y0 + bar_pad
         y1_bar = y0 + row_h - bar_pad
         
-        cached = schedules_cache.get(get_cache_key(region, grp))
-        sched_data = cached[target_day] if cached and cached.get(target_day) else {}
-        
+        sched_data = schedules.get(grp) or {}
+
         blocks = []
         cur_code = None
         start_m_idx = 0
@@ -607,9 +644,7 @@ def generate_general_schedule_chart(region, target_day, date_str):
             if m_idx < 48:
                 h = m_idx // 2
                 m = (m_idx % 2) * 30
-                code = sched_data.get(f"{h:02}:{m:02}", "0")
-                if not show_maybe and code == "10": 
-                    code = "0"
+                code = normalize_code(sched_data.get(f"{h:02}:{m:02}")) or "?"
             else: 
                 code = None
             
@@ -620,16 +655,14 @@ def generate_general_schedule_chart(region, target_day, date_str):
                 start_m_idx = m_idx
 
         for b in blocks:
-            color = C_ON
-            if b['code'] == "1": color = C_OFF
-            elif b['code'] == "10": color = C_MAYBE
-            
+            color = {"0": C_ON, "1": C_OFF, "10": C_MAYBE, "?": C_UNKNOWN}[b["code"]]
+
             x0 = left_margin + b['s'] * (col_w / 2)
             x1 = left_margin + b['e'] * (col_w / 2)
             
             draw.rectangle([x0, y0_bar, x1, y1_bar], fill=color)
             
-            if (x1 - x0) >= col_w: 
+            if (x1 - x0) >= col_w and b["code"] in ("0", "1"):
                 cx = int((x0 + x1) / 2)
                 cy = int((y0_bar + y1_bar) / 2)
                 icon = icon_on if b['code'] != "1" else icon_off
@@ -646,7 +679,6 @@ def generate_general_schedule_chart(region, target_day, date_str):
     draw.text((15, top_margin - 20), "Група ↓", font=font_sm, fill=C_SUBTEXT)
     draw.text((15, height - bottom_margin + 8), "Група ↑", font=font_sm, fill=C_SUBTEXT)
 
-    # watermark
     add_diagonal_watermark(img, bot_user)
 
     img = img.convert('RGB')
@@ -655,15 +687,11 @@ def generate_general_schedule_chart(region, target_day, date_str):
     buf.seek(0)
     return buf
 
-# Schedule formatting
+
 def format_schedule_list(schedule, region):
-    show_maybe = (region == "ternopil")
+    show_maybe = region == "ternopil" or "10" in schedule.values()
     
-    STATUS_MAP = {
-        "0": ("🟢", "Є світло"), 
-        "1": ("🔴", "НЕМАЄ світла"), 
-        "10": ("🟡", "Можливе вимкнення") if show_maybe else ("🟢", "Є світло")
-    }
+    icons = {"0": "🟢", "1": "🔴", "10": "🟡"}
     
     lines = []
     for h in range(12):
@@ -674,89 +702,21 @@ def format_schedule_list(schedule, region):
             c1 = schedule.get(t1, "?")
             c2 = schedule.get(t2, "?")
             
-            icon1 = STATUS_MAP.get(c1, ('❓',))[0]
-            icon2 = STATUS_MAP.get(c2, ('❓',))[0]
+            icon1 = icons.get(c1, "❓")
+            icon2 = icons.get(c2, "❓")
             
             lines.append(f"{t1} {icon1}    {t2} {icon2}")
             
     if show_maybe:
-        legend = "\n\n🟢 — Є світло\n🟡 — Можливе вимкнення\n🔴 — Немає світла"
+        legend = "\n\n🟢 Є світло\n🟡 Можливе вимкнення\n🔴 Немає світла"
     else:
-        legend = "\n\n🟢 — Є світло\n🔴 — Немає світла"
+        legend = "\n\n🟢 Є світло\n🔴 Немає світла"
         
+    if any("❓" in line for line in lines):
+        legend += "\n❓ Немає даних"
     return "\n".join(lines) + legend
 
-def get_current_status_message(schedule, region):
-    now = datetime.now(KYIV_TZ)
-    minute = 30 if now.minute >= 30 else 0
-    current_slot = f"{now.hour:02}:{minute:02}"
-    show_maybe = (region == "ternopil")
-    
-    full_schedule = {}
-    for h in range(24):
-        for m in (0, 30):
-            key = f"{h:02}:{m:02}"
-            code = schedule.get(key, "10")
-            if not show_maybe and code == "10":
-                code = "0"
-            full_schedule[key] = code
-            
-    times = sorted(list(full_schedule.keys()))
-    cur_code = full_schedule.get(current_slot, "10" if show_maybe else "0")
-    
-    if show_maybe:
-        is_light_now = cur_code in ["0", "10"]
-    else:
-        is_light_now = cur_code == "0"
-    
-    try: 
-        curr_idx = times.index(current_slot)
-    except ValueError: 
-        return "⚠️ Не вдалося визначити час."
 
-    start_idx = curr_idx
-    while start_idx > 0:
-        prev_code = full_schedule[times[start_idx - 1]]
-        prev_is_light = prev_code in ["0", "10"] if show_maybe else prev_code == "0"
-        
-        if prev_is_light != is_light_now:
-            break
-        start_idx -= 1
-        
-    start_slot = times[start_idx]
-
-    end_idx = curr_idx
-    end_slot = "24:00"
-    while end_idx < len(times) - 1:
-        next_code = full_schedule[times[end_idx + 1]]
-        next_is_light = next_code in ["0", "10"] if show_maybe else next_code == "0"
-        
-        if next_is_light != is_light_now:
-            end_slot = times[end_idx + 1]
-            break
-        end_idx += 1
-
-    total_m = (_t2m(end_slot) if end_slot != "24:00" else 24*60) - _t2m(start_slot)
-    h, m = divmod(total_m, 60)
-    dur_str = f"{h} год" + (f" {m} хв" if m else "")
-    
-    if show_maybe:
-        SMAP = {"0": ("🟢", "Є світло"), "1": ("🔴", "НЕМАЄ світла"), "10": ("🟡", "Можливе відключення")}
-    else:
-        SMAP = {"0": ("🟢", "Є світло"), "1": ("🔴", "НЕМАЄ світла"), "10": ("🟢", "Є світло")}
-        
-    icon, text_status = SMAP.get(cur_code, ("❓", "Невідомо"))
-    
-    msg = f"Зараз ({current_slot}): {icon} <b>{text_status}</b>\n"
-    if is_light_now:
-        msg += f"Світло БУДЕ з {start_slot} по {end_slot}\n"
-    else:
-        msg += f"Світла НЕ БУДЕ з {start_slot} по {end_slot}\n"
-    msg += f"⏱ Всього: <b>{dur_str}</b>"
-    
-    return msg
-
-# Keyboard builders
 def main_menu_kb():
     markup = types.ReplyKeyboardMarkup(resize_keyboard=True)
     markup.row("📅 Отримати графік", "💡 Стан")
@@ -779,28 +739,84 @@ def groups_kb(region="ternopil"):
     markup = types.InlineKeyboardMarkup()
     groups = get_groups_for_region(region)
     
-    if region == "kyiv-city":
+    columns = 5 if region == "kyiv-city" else 2
+    for index in range(0, len(groups), columns):
         row = []
-        for g in groups:
-            row.append(types.InlineKeyboardButton(g, callback_data=f"set_group_{g}"))
-            if len(row) == 5: 
-                markup.row(*row)
-                row = []
-        if row: 
-            markup.row(*row)
-    else:
-        for i in range(1, 7): 
-            markup.row(
-                types.InlineKeyboardButton(f"Група {i}.1", callback_data=f"set_group_{i}.1"), 
-                types.InlineKeyboardButton(f"Група {i}.2", callback_data=f"set_group_{i}.2")
-            )
-            
+        for group in groups[index:index + columns]:
+            label = group if region == "kyiv-city" else f"Група {group}"
+            row.append(types.InlineKeyboardButton(label, callback_data=f"set_group_{group}"))
+        markup.row(*row)
     return markup
 
 # Bot handlers
+
+def source_selection(chat_id):
+    user = db_get_user(chat_id)
+    if user and user[0] in REGIONS_CONFIG and user[1] in supported_groups(user[0]):
+        return user[0], user[1]
+    return None
+
+
+@bot.message_handler(commands=["sources"])
+def send_sources(message):
+    chat_id = message.chat.id
+    selection = source_selection(chat_id)
+    text = sources.catalogue(REGIONS_CONFIG)
+    markup = None
+    if selection:
+        region, group = selection
+        chain = sources.providers(region, REGIONAL_FILES)
+        order = " → ".join(sources.link(source) for source in chain.values())
+        text = f"<b>{REGIONS_CONFIG[region]['name']} · група {group}</b>\nПорядок перевірки\n{order}\n\n{text}"
+        markup = types.InlineKeyboardMarkup()
+        markup.add(types.InlineKeyboardButton("🔎 Перевірити мою групу", callback_data="check_sources"))
+    else:
+        text += "\n\nОберіть область і групу через /start, щоб перевірити свій графік."
+    bot.send_message(chat_id, text, parse_mode="HTML", disable_web_page_preview=True, reply_markup=markup)
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "check_sources")
+def check_my_sources(call):
+    chat_id = call.message.chat.id
+    selection = source_selection(chat_id)
+    if not selection:
+        return bot.answer_callback_query(call.id, "Оберіть область і групу через /start")
+    bot.answer_callback_query(call.id, "Перевіряю графік групи")
+    region, group = selection
+    chain = sources.providers(region, REGIONAL_FILES)
+    try:
+        today = datetime.now(KYIV_TZ).date()
+        schedules_cache.refresh(region, [group], today, load_schedules)
+        today = datetime.now(KYIV_TZ).date()
+        snapshot = {}
+        priorities = {}
+        for day in (today, today + timedelta(days=1)):
+            slots = schedules_cache.get(region, group, day)
+            confirmed = schedules_cache.get(region, group, day, confirmed=True)
+            snapshot[day] = slots, confirmed is not None and confirmed == slots
+            if len(chain) == 1:
+                priorities[day] = next(iter(chain))
+        if len(chain) > 1:
+            with sqlite3.connect(DB_FILE) as conn:
+                for day, (slots, _) in snapshot.items():
+                    if slots is None:
+                        continue
+                    row = conn.execute("""
+                        SELECT priority FROM schedule_sources
+                        WHERE region=? AND group_id=? AND day=? AND version=?
+                    """, (region, group, day.isoformat(), schedule_version(slots))).fetchone()
+                    if row:
+                        priorities[day] = row[0]
+        text = sources.group_report(REGIONS_CONFIG[region]["name"], group, chain, snapshot, priorities, today)
+        text += "\n\nПеревірка охоплює повноту графіка. Фактична наявність світла може відрізнятися."
+    except Exception:
+        logger.exception("Помилка перевірки джерел")
+        text = "Не вдалося перевірити графік. Спробуйте пізніше."
+    bot.send_message(chat_id, text, parse_mode="HTML", disable_web_page_preview=True)
+
+
 @bot.message_handler(commands=['start'])
 def send_welcome(message):
-    init_db()
     try:
         user_id = message.chat.id
         db_update_user_activity(user_id, message.from_user.username)
@@ -811,14 +827,14 @@ def send_welcome(message):
             rname = REGIONS_CONFIG.get(region, {}).get('name', region)
             bot.send_message(
                 user_id, 
-                f"Вітаю! 👋\nВаша область: <b>{rname}</b>\nВаша група: <b>{group_id}</b>\n\nДля зміни — скористайтесь <b>⚙️ Налаштування</b>", 
+                f"Вітаю! 👋\nВаша область: <b>{rname}</b>\nВаша група: <b>{group_id}</b>\n\nЩоб змінити дані, натисніть <b>⚙️ Налаштування</b>.\n/sources - джерела й перевірка графіка.",
                 reply_markup=main_menu_kb(), 
                 parse_mode="HTML"
             )
         else: 
             bot.send_message(
                 user_id, 
-                "👋 Вітаю!\n\nСпочатку оберіть вашу <b>область</b>:", 
+                "👋 Вітаю!\n/sources - джерела графіків\n\nОберіть <b>область</b>",
                 reply_markup=region_kb(), 
                 parse_mode="HTML"
             )
@@ -829,28 +845,31 @@ def send_welcome(message):
 def callback_set_region(call):
     try:
         region = call.data.replace('set_region_', '')
+        if region not in REGIONS_CONFIG:
+            return bot.answer_callback_query(call.id, "Оберіть область ще раз")
         db_set_region(call.message.chat.id, region, call.from_user.username)
         rname = REGIONS_CONFIG.get(region, {}).get('name', region)
         
         bot.answer_callback_query(call.id, f"Обрано: {rname}")
         bot.send_message(
             call.message.chat.id, 
-            f"✅ Область: <b>{rname}</b>\n\nТепер оберіть вашу <b>групу</b>:", 
+            f"✅ Область: <b>{rname}</b>\n\nОберіть <b>групу</b>",
             reply_markup=groups_kb(region), 
             parse_mode="HTML"
         )
-    except Exception: 
-        pass
+    except Exception:
+        logger.exception("Помилка вибору області")
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('set_group_'))
 def callback_set_group(call):
     try:
         group_id = call.data.replace('set_group_', '')
         user_id = call.message.chat.id
-        db_set_group(user_id, group_id, call.from_user.username)
-        
         user_data = db_get_user(user_id)
-        region = user_data[0] if user_data else "ternopil"
+        if not user_data or group_id not in get_groups_for_region(user_data[0]):
+            return bot.answer_callback_query(call.id, "Оберіть актуальну групу в налаштуваннях")
+        region = user_data[0]
+        db_set_group(user_id, group_id, call.from_user.username)
         rname = REGIONS_CONFIG.get(region, {}).get('name', "ternopil")
         
         bot.answer_callback_query(call.id, "Групу збережено!")
@@ -860,31 +879,40 @@ def callback_set_group(call):
             reply_markup=main_menu_kb(), 
             parse_mode="HTML"
         )
-    except Exception: 
-        pass
+        if user_data[2]:
+            get_cached_schedule(region, group_id)
+    except Exception:
+        logger.exception("Помилка вибору групи")
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('show_tomorrow_'))
 def callback_show_tomorrow(call):
     try:
-        udata = db_get_user(call.message.chat.id)
+        user_id = call.message.chat.id
+        udata = db_get_user(user_id)
         if not udata: 
             return
             
         region, group_id = udata[0], udata[1]
         cached = get_cached_schedule(region, group_id)
-        
+        if group_id not in get_groups_for_region(region) and not (cached and (cached["today"] or cached["tomorrow"])):
+            bot.answer_callback_query(call.id)
+            return bot.send_message(user_id, "Для збереженої групи немає даних. Оберіть свою групу:",
+                                    reply_markup=groups_kb(region))
+
+        if cached and cached.get("tomorrow") == {}:
+            return bot.answer_callback_query(call.id, "Екстрені відключення. Графік на завтра недоступний.")
         if cached and cached.get('tomorrow'):
             text = format_schedule_list(cached['tomorrow'], region)
             bot.send_message(
                 call.message.chat.id, 
-                f"📅 <b>Графік на ЗАВТРА ({cached['tomorrow_date']}):</b>\n\n{text}", 
+                f"📅 <b>Графік на завтра ({cached['tomorrow_date']}):</b>\n\n{text}",
                 parse_mode="HTML"
             )
             bot.answer_callback_query(call.id)
         else: 
-            bot.answer_callback_query(call.id, "Графік на завтра ще не доступний")
-    except Exception: 
-        pass
+            bot.answer_callback_query(call.id, "Графіка на завтра ще немає")
+    except Exception:
+        logger.exception("Помилка показу графіка на завтра")
 
 @bot.message_handler(func=lambda message: message.text == "📅 Отримати графік")
 def send_schedule(message):
@@ -898,26 +926,36 @@ def send_schedule(message):
             
         region, group_id = udata[0], udata[1]
         cached = get_cached_schedule(region, group_id)
+        if group_id not in get_groups_for_region(region) and not (cached and (cached["today"] or cached["tomorrow"])):
+            return bot.send_message(user_id, "Для збереженої групи немає даних. Оберіть свою групу:",
+                                    reply_markup=groups_kb(region))
         rname = REGIONS_CONFIG.get(region, {}).get('name', region)
 
+        if cached and cached.get("today") == {}:
+            markup = None
+            if cached.get("tomorrow"):
+                markup = types.InlineKeyboardMarkup()
+                markup.add(types.InlineKeyboardButton("Графік на завтра", callback_data=f"show_tomorrow_{group_id}"))
+            return bot.send_message(user_id, "🚨 Діють екстрені відключення. Плановий графік не діє.",
+                                    reply_markup=markup)
         if cached and cached.get('today'):
             markup = types.InlineKeyboardMarkup()
             if cached.get('tomorrow'): 
-                markup.add(types.InlineKeyboardButton(f"➡️ Графік на Завтра ({cached['tomorrow_date']})", callback_data=f"show_tomorrow_{group_id}"))
+                markup.add(types.InlineKeyboardButton(f"➡️ Графік на завтра ({cached['tomorrow_date']})", callback_data=f"show_tomorrow_{group_id}"))
                 
             text = format_schedule_list(cached['today'], region)
             bot.send_message(
                 user_id, 
-                f"📅 <b>Графік на СЬОГОДНІ ({cached['today_date']}):</b>\n<i>{rname}, Група {group_id}</i>\n\n{text}", 
+                f"📅 <b>Графік на сьогодні ({cached['today_date']}):</b>\n<i>{rname}, Група {group_id}</i>\n\n{text}",
                 parse_mode="HTML", 
                 reply_markup=markup if cached.get('tomorrow') else None
             )
         elif cached and cached.get('tomorrow'):
             markup = types.InlineKeyboardMarkup()
-            markup.add(types.InlineKeyboardButton(f"➡️ Графік на Завтра ({cached['tomorrow_date']})", callback_data=f"show_tomorrow_{group_id}"))
+            markup.add(types.InlineKeyboardButton(f"➡️ Графік на завтра ({cached['tomorrow_date']})", callback_data=f"show_tomorrow_{group_id}"))
             bot.send_message(
                 user_id, 
-                f"<i>{rname}, Група {group_id}</i>\n\n❌ Графік на сьогодні не знайдений.\nАле є графік на завтра:", 
+                f"<i>{rname}, Група {group_id}</i>\n\n❌ Графіка на сьогодні немає. На завтра вже є.",
                 parse_mode="HTML", 
                 reply_markup=markup
             )
@@ -938,9 +976,16 @@ def send_status(message):
             
         region, group_id = udata[0], udata[1]
         cached = get_cached_schedule(region, group_id)
+        if group_id not in get_groups_for_region(region) and not (cached and (cached["today"] or cached["tomorrow"])):
+            return bot.send_message(user_id, "Для збереженої групи немає даних. Оберіть свою групу:",
+                                    reply_markup=groups_kb(region))
         
+        if cached and cached.get("today") == {}:
+            return bot.send_message(user_id, "🚨 Діють екстрені відключення. Плановий графік не діє.")
         if cached and cached.get('today'): 
-            text = get_current_status_message(cached['today'], region)
+            days = {datetime.fromisoformat(cached[k + "_date"]).date(): cached[k]
+                    for k in ("today", "tomorrow")}
+            text = current_status(days, datetime.now(KYIV_TZ))
             rname = REGIONS_CONFIG.get(region, {}).get('name', region)
             bot.send_message(
                 user_id, 
@@ -948,9 +993,9 @@ def send_status(message):
                 parse_mode="HTML"
             )
         else: 
-            bot.send_message(user_id, "Дані відсутні.")
-    except Exception: 
-        pass
+            bot.send_message(user_id, "Поки немає даних.")
+    except Exception:
+        logger.exception("Помилка відображення стану")
 
 @bot.message_handler(func=lambda message: message.text == "📊 Загальний графік")
 def send_chart(message):
@@ -969,27 +1014,30 @@ def send_chart(message):
         if not groups: 
             return bot.send_message(user_id, "❌ Немає груп для цієї області.")
         
-        cached = get_cached_schedule(region, groups[0])
-        target_day, date_str, label = None, None, None
-        
-        if cached and cached.get('today'):
-            target_day, date_str, label = 'today', cached['today_date'], "СЬОГОДНІ"
-        elif cached and cached.get('tomorrow'):
-            target_day, date_str, label = 'tomorrow', cached['tomorrow_date'], "ЗАВТРА"
-        else: 
+        today = datetime.now(KYIV_TZ).date()
+        schedules_cache.refresh(region, groups, today, load_schedules)
+        today = datetime.now(KYIV_TZ).date()
+        for day in (today, today + timedelta(days=1)):
+            schedules = {g: schedules_cache.get(region, g, day) for g in groups}
+            if any(schedules.values()):
+                break
+        else:
+            if schedules_cache.get(region, udata[1], today) == {}:
+                return bot.send_message(user_id, "🚨 Діють екстрені відключення. Плановий графік не діє.")
             return bot.send_message(user_id, "Немає даних для графіка.")
-            
-        buf = generate_general_schedule_chart(region, target_day, date_str)
+
+        label = "сьогодні" if day == today else "завтра"
+        buf = generate_general_schedule_chart(region, day, schedules)
         rname = REGIONS_CONFIG.get(region, {}).get('name', region)
         bot.send_photo(
             user_id, 
             buf, 
-            caption=f"📊 <b>Загальний графік на {label}</b>\n{rname} | {date_str}",
+            caption=f"📊 <b>Загальний графік на {label}</b>\n{rname} | {day}",
             parse_mode="HTML"
         )
     except Exception as e:
         logger.error(f"Chart error: {e}")
-        bot.send_message(message.chat.id, "❌ Не вдалося згенерувати графік.")
+        bot.send_message(message.chat.id, "❌ Не вдалося створити графік.")
 
 @bot.message_handler(func=lambda message: message.text == "⚙️ Налаштування")
 def settings(message):
@@ -1015,8 +1063,8 @@ def settings(message):
             reply_markup=markup, 
             parse_mode="HTML"
         )
-    except Exception: 
-        pass
+    except Exception:
+        logger.exception("Помилка показу налаштувань")
 
 @bot.callback_query_handler(func=lambda call: call.data == "change_region")
 def change_region_btn(call): 
@@ -1033,6 +1081,9 @@ def change_group_btn(call):
 @bot.callback_query_handler(func=lambda call: call.data == "toggle_notif")
 def toggle_notifications(call):
     ns = db_toggle_notification(call.message.chat.id)
+    if ns is None:
+        return bot.answer_callback_query(call.id, "Не вдалося зберегти налаштування")
+    bot.answer_callback_query(call.id)
     notif_status = "Увімкнено ✅" if ns else "Вимкнено 🔕"
     
     markup = types.InlineKeyboardMarkup()
@@ -1046,10 +1097,15 @@ def toggle_notifications(call):
             call.message.message_id, 
             reply_markup=markup
         )
-    except Exception: 
-        pass
-        
+        if ns:
+            user = db_get_user(call.message.chat.id)
+            if user and user[1]:
+                get_cached_schedule(user[0], user[1])
+    except Exception:
+        logger.exception("Помилка оновлення кнопок сповіщень")
+
 # Admin commands
+
 @bot.message_handler(commands=['msg_id'])
 def admin_send_private(message):
     if message.from_user.id != ADMIN_ID:
@@ -1067,55 +1123,26 @@ def admin_send_private(message):
         bot.reply_to(message, f"❌ Помилка: {e}")
 
 @bot.message_handler(commands=['help'])
-def admin_help(message):
+def send_help(message):
     if message.from_user.id != ADMIN_ID:
-        return
-    
-    help_text = """<b>Команди Адміністратора</b>
+        return bot.reply_to(message, "/start - обрати область і групу\n"
+                                     "/sources - джерела й перевірка графіка\n"
+                                     "/help - список команд")
 
-📊 <b>СТАТИСТИКА:</b>
+    help_text = """🤖 <b>Команди адміністратора</b>
 
-/stats - Базова статистика
-├ Кількість користувачів загалом
-├ Розподіл по областях
-└ Користувачі без групи
+/start - обрати область і групу
+/stats - статистика користувачів за областями
+/analytics - активність і популярні групи
+/export_no_username - до 50 користувачів без username
+/export_blocked - до 50 користувачів, які заблокували бота
+/msg_id [ID] [текст] - написати одному користувачу
+/msg_all [текст] - написати активним підписникам з увімкненими сповіщеннями
+/sources - джерела й перевірка графіка
+/help - показати команди
 
-/analytics - Детальна аналітика
-├ Активні/заблоковані користувачі
-├ Користувачі з/без username
-├ Активність за 24 год / 7 днів / 30 днів
-├ Топ-5 областей за тиждень
-├ Топ-5 груп по популярності
-└ Останні 10 користувачів з часом
+Приклад: <code>/msg_id 123456789 Привіт!</code>"""
 
-📤 <b>ЕКСПОРТ ДАНИХ:</b>
-
-/export_no_username - Список без username
-└ До 50 користувачів без username
-
-/export_blocked - Список заблокованих
-└ Користувачі, які заблокували бота
-
-💬 <b>РОЗСИЛКА:</b>
-
-/msg_id [ID] [текст] - Надіслати одному
-└ Приклад: /msg_id 123456789 Привіт!
-
-/msg_all [текст] - Розсилка всім
-├ Відправляє всім з notifications=1
-├ Автоматично позначає заблокованих
-└ Показує статистику доставки
-
-❓ <b>ІНШЕ:</b>
-
-/help
-
-<b>💡 Підказки:</b>
-• Бот автоматично зберігає username
-• При розсилці позначає заблокованих як is_active=0
-• last_activity оновлюється при кожній дії
-• Всі повідомлення підтримують HTML розмітку"""
-    
     bot.reply_to(message, help_text, parse_mode="HTML")
 
 @bot.message_handler(commands=['msg_all'])
@@ -1130,7 +1157,7 @@ def admin_send_broadcast(message):
         msg_text = parts[1]
         users = db_get_all_users_with_groups()
         bot.reply_to(message, f"⏳ Розсилка на {len(users)} користувачів...")
-        success = blocked = 0
+        success = blocked = failed = 0
         
         with sqlite3.connect(DB_FILE) as conn:
             cursor = conn.cursor()
@@ -1142,18 +1169,22 @@ def admin_send_broadcast(message):
                     success += 1
                     time.sleep(1.05)
                 except Exception as e:
+                    if getattr(e, "error_code", None) != 403:
+                        failed += 1
+                        logger.warning("Помилка розсилки: %s", type(e).__name__)
+                        continue
                     blocked += 1
                     cursor.execute(
                         "UPDATE users SET is_active = 0 WHERE user_id = ?",
                         (user_id,)
                     )
-                    logger.info(f"User {user_id} marked as inactive (blocked bot)")
+                    conn.commit()
             
             conn.commit()
         
         bot.send_message(
             message.chat.id,
-            f"🏁 Розсилку завершено!\n✅ Отримали: {success}\n💀 Заблокували: {blocked}"
+            f"🏁 Розсилку завершено!\n✅ Отримали: {success}\n💀 Заблокували: {blocked}\n⚠️ Помилки: {failed}"
         )
     except Exception as e:
         bot.reply_to(message, f"❌ Помилка: {e}")
@@ -1170,7 +1201,7 @@ def admin_stats(message):
             
             for region_key, config in sorted(REGIONS_CONFIG.items(), key=lambda x: x[1]['name']):
                 count = cursor.execute(
-                    f"SELECT COUNT(*) FROM users WHERE region=?", (region_key,)
+                    "SELECT COUNT(*) FROM users WHERE region=?", (region_key,)
                 ).fetchone()[0]
                 if count > 0:
                     stats_lines.append(f"{config['name']}: {count}")
@@ -1243,9 +1274,9 @@ def admin_analytics(message):
                 LIMIT 10
             ''').fetchall()
 
-            msg = f"""📈 <b>Детальна Аналітика</b>
+            msg = f"""📈 <b>Детальна аналітика</b>
 
-<b>Загальна статистика:</b>
+👥 <b>Загальна статистика:</b>
 • Всього користувачів: {total}
 • ✅ Активні (не заблокували): {active} ({active*100//total if total > 0 else 0}%)
 • 🚫 Заблокували бота: {blocked} ({blocked*100//total if total > 0 else 0}%)
@@ -1285,7 +1316,7 @@ def admin_analytics(message):
                             time_str = f"{time_ago.seconds // 60}хв"
                     else:
                         time_str = "?"
-                except:
+                except (ValueError, TypeError):
                     time_str = "?"
                 
                 msg += f"\n• {uid} ({username_str}) - {region_name} гр.{group_str} [{time_str}]"
@@ -1327,7 +1358,7 @@ def export_no_username(message):
                         time_str = last_time.strftime("%d.%m %H:%M")
                     else:
                         time_str = "немає"
-                except:
+                except (ValueError, TypeError):
                     time_str = "?"
                 
                 msg += f"{status} <code>{uid}</code> | {region_name} {group_str} | {time_str}\n"
@@ -1371,7 +1402,7 @@ def export_blocked(message):
                         time_str = last_time.strftime("%d.%m")
                     else:
                         time_str = "?"
-                except:
+                except (ValueError, TypeError):
                     time_str = "?"
                 
                 msg += f"<code>{uid}</code> ({username_str}) | {region_name} {group_str} | {time_str}\n"
@@ -1384,90 +1415,128 @@ def export_blocked(message):
         bot.reply_to(message, f"❌ Помилка: {e}")
 
 # Background scheduler
-def update_all_schedules():
-    all_users = db_get_all_users_with_groups()
-    needed = set((u[1], u[2]) for u in all_users if u[2])
-    
+
+def notify_schedule(conn, region, group, users, day, today, slots, baseline=None):
+    # Compare by date to avoid duplicate alerts at midnight.
+    key = region, group, day.isoformat()
+    versions = dict(conn.execute(
+        "SELECT user_id, version FROM schedule_versions WHERE region=? AND group_id=? AND day=?", key
+    ))
+    version = schedule_version(slots)
+    save = """INSERT OR REPLACE INTO schedule_versions
+              (region, group_id, day, user_id, version) VALUES (?, ?, ?, ?, ?)"""
+    if day == today:
+        initial = json.dumps(baseline, sort_keys=True, separators=(",", ":")) if baseline else version
+        new_users = [uid for uid in users if uid not in versions]
+        if new_users:
+            conn.executemany(save, [(*key, uid, initial) for uid in new_users])
+            conn.commit()
+            versions.update(dict.fromkeys(new_users, initial))
+
+    conn.execute("DELETE FROM outbox WHERE region=? AND group_id=? AND day=? AND event_time=0 AND version!=?",
+                 (*key, version))
+    label = "сьогодні" if day == today else "завтра"
+    body = None
+    for uid in users:
+        if versions.get(uid) == version:
+            continue
+        if datetime.now(KYIV_TZ).date() != today:
+            return
+        if body is None:
+            body = f"<i>{REGIONS_CONFIG[region]['name']}, група {group}</i>\n\n{format_schedule_list(slots, region)}"
+        if uid in versions:
+            title = f"⚠️ <b>Оновлено графік на {label} ({day})</b>"
+        else:
+            title = f"📅 <b>З’явився графік на завтра ({day})</b>"
+        delivery.enqueue(conn, uid, region, group, day.isoformat(), 0, version, f"{title}\n{body}", today)
+    conn.commit()
+
+
+def refresh_subscriptions(region, groups, today):
+    previous = {g: schedules_cache.get(region, g, today) for g in groups}
+    schedules_cache.refresh(region, groups, today, load_schedules, force=True)
     with sqlite3.connect(DB_FILE) as conn:
-        for (r, g) in needed:
-            old = schedules_cache.get(get_cache_key(r, g))
-            schedules_cache.pop(get_cache_key(r, g), None) 
-            new = get_cached_schedule(r, g)
-            
-            if not new or not old: 
-                continue
-            
-            targets = [u[0] for u in all_users if u[1] == r and u[2] == g]
-            
-            if new.get('today') and new.get('today') != old.get('today'):
-                text = format_schedule_list(new['today'], r)
-                for uid in targets:
-                    try: 
-                        bot.send_message(
-                            uid, 
-                            f"⚠️ <b>Графік на СЬОГОДНІ ЗМІНИВСЯ!</b>\n\n{text}", 
-                            parse_mode="HTML"
-                        )
-                    except Exception: 
-                        pass
+        for day in (today, today + timedelta(days=1)):
+            for group, users in groups.items():
+                if datetime.now(KYIV_TZ).date() != today:
+                    return
+                slots = schedules_cache.get(region, group, day, confirmed=True)
+                if slots:
+                    notify_schedule(conn, region, group, users, day, today, slots, previous[group])
+
+
+def update_all_schedules():
+    today = datetime.now(KYIV_TZ).date()
+    subscriptions = defaultdict(lambda: defaultdict(list))
+    for uid, region, group in db_get_all_users_with_groups():
+        if region in REGIONS_CONFIG and group in supported_groups(region):
+            subscriptions[region][group].append(uid)
+    with sqlite3.connect(DB_FILE) as conn:
+        conn.execute("DELETE FROM schedule_versions WHERE day < ?", (today.isoformat(),))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+        tasks = [pool.submit(refresh_subscriptions, r, groups, today)
+                 for r, groups in subscriptions.items()]
+        for task in tasks:
+            try:
+                task.result()
+            except Exception:
+                logger.exception("Не вдалося оновити графіки регіону")
+
 
 def check_upcoming_changes():
     now = datetime.now(KYIV_TZ)
-    if now.minute not in (0, 30): 
+    # Retry while the cache loads.
+    if now.minute % 30 > 2:
         return
-        
-    future_time = now + timedelta(minutes=30)
-    fs = f"{future_time.hour:02}:{30 if future_time.minute >= 30 else 0:02}"
-    cs = f"{now.hour:02}:{30 if now.minute >= 30 else 0:02}"
-    
-    for uid, r, g in db_get_all_users_with_groups():
-        ak = f"{uid}_{fs}"
-        if last_sent_alerts.get(ak) or not schedules_cache.get(get_cache_key(r, g)): 
-            continue
-            
-        td = schedules_cache[get_cache_key(r, g)].get('today', {})
-        if not td: 
-            continue
-            
-        sm = (r == "ternopil")
-        cc = td.get(cs)
-        fc = td.get(fs)
-        if cc is None or fc is None: 
-            continue
-        
-        cl = cc in ["0", "10"] if sm else cc == "0"
-        fl = fc in ["0", "10"] if sm else fc == "0"
-        
-        if cl != fl:
-            times_to_check = sorted(td.keys())[sorted(td.keys()).index(fs):]
-            dur = sum(30 for t in times_to_check if (td[t] in ["0", "10"] if sm else td[t] == "0") == fl)
-            
-            if fl:
-                m = f"🟢 Через 30 хв ({fs}) буде світло!\n⏱ Всього: {dur//60} год {dur%60} хв"
-            else:
-                m = f"🔴 Через 30 хв ({fs}) вимкнення світла!\n⏱ Всього: {dur//60} год {dur%60} хв"
-                
-            try: 
-                bot.send_message(uid, m, parse_mode="HTML")
-                last_sent_alerts[ak] = True
-            except Exception: 
-                pass
+    today = now.date()
+    messages = {}
+    with sqlite3.connect(DB_FILE) as conn:
+        conn.execute("DELETE FROM sent_alerts WHERE event_time <= ?", (int(now.timestamp()),))
+        conn.commit()
+        sent = set(conn.execute("SELECT user_id, region, group_id, event_time FROM sent_alerts"))
+        for uid, region, group in db_get_all_users_with_groups():
+            key = region, group
+            if key not in messages:
+                messages[key] = current_reminder(region, group, now)
+            alert = messages[key]
+            if not alert:
+                continue
+            event_time, text = alert
+            identity = uid, region, group, event_time
+            if identity in sent:
+                continue
+            delivery.enqueue(conn, uid, region, group, today.isoformat(), event_time, "", text, today)
 
-def scheduler_loop():
-    schedule.every(15).minutes.do(update_all_schedules)
-    schedule.every(1).minutes.do(check_upcoming_changes)
-    
-    while True: 
-        schedule.run_pending()
-        time.sleep(1)
+
+def current_reminder(region, group, now):
+    today = now.date()
+    days = {day: schedules_cache.get(region, group, day, confirmed=True)
+            for day in (today, today + timedelta(days=1))}
+    return upcoming_alert(days, now)
+
+
+def deliver_messages():
+    delivery.deliver(DB_FILE, bot, lambda: datetime.now(KYIV_TZ), current_reminder)
+
+
+def run_periodically(job, interval):
+    while True:
+        started = time.monotonic()
+        try:
+            job()
+        except Exception:
+            logger.exception("Помилка фонового завдання %s", job.__name__)
+        time.sleep(max(1, interval - (time.monotonic() - started)))
+
 
 if __name__ == "__main__":
     init_db()
-    threading.Thread(target=scheduler_loop, daemon=True).start()
+    for job, interval in ((update_all_schedules, REFRESH_SECONDS), (check_upcoming_changes, 15), (deliver_messages, 1)):
+        threading.Thread(target=run_periodically, args=(job, interval), daemon=True).start()
     
     while True:
         try: 
             bot.infinity_polling(timeout=10, long_polling_timeout=5)
-        except Exception as e: 
-            logger.critical(f"Bot crash: {e}. Restarting...")
+        except Exception as e:
+            logger.critical("Збій бота (%s), повторний запуск", type(e).__name__)
             time.sleep(8)
