@@ -1,18 +1,20 @@
 import json
 import logging
 import os
-import shutil
 import tempfile
 import time
+from base64 import b64encode
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+
+import requests
 
 from schedules import NO_GPV, SLOTS, parse_ternopil
 
 logger = logging.getLogger(__name__)
-SITE = "https://poweron.toe.com.ua"
-API_BASE = "https://api-poweron.toe.com.ua/api/a_gpv_g"
+API_ROOT = "https://api-poweron.toe.com.ua/api/"
+API_BASE = API_ROOT + "a_gpv_g"
 CACHE = Path(__file__).with_name(".env.toe.json")
 ADDRESSES = {
     "1.1": ("Шумськ (Шумська ОТГ)",),
@@ -68,69 +70,53 @@ def parse_response(payload, group, today):
     return parse_ternopil(items, group, today)
 
 
-def lookup(page, group, today):
-    landing = page.goto(SITE, wait_until="domcontentloaded")
-    if not landing or not landing.ok:
-        raise RuntimeError("ТОЕ недоступне")
-    for n, name in enumerate(ADDRESSES[group]):
-        field = page.locator("input").nth(n)
-        field.click()
-        field.fill(name.split(" (")[0])
-        with page.expect_response(lambda r: urlsplit(r.url).path == "/api/pw-accounts/building-groups") as ready:
-            page.get_by_role("option", name=name, exact=True).click()
-        ready.value.finished()
+def directory(path, params):
+    response = requests.get(API_ROOT + path, params=params, timeout=(3, 5), allow_redirects=False)
+    response.raise_for_status()
+    return response.json()
 
-    with page.expect_response(lambda r: r.url.split("?")[0] == API_BASE) as pending:
-        page.get_by_text("Знайти", exact=True).first.click()
-    response = pending.value
-    if response.status in (403, 429):
-        raise RuntimeError("ТОЕ обмежило доступ")
-    query = parse_qs(urlsplit(response.url).query)
-    if response.status != 200 or query.get("group[]") != [group]:
+
+def lookup(group, cities):
+    city, *address = ADDRESSES[group]
+    city_id, = [row["id"] for row in cities if row.get("otg")
+                and f"{row['name']} ({row['otg']['name']} ОТГ)" == city]
+    params = {"cityId": city_id}
+    if address:
+        streets = directory("pw_streets", {"pagination": "false", "city.id": city_id})["hydra:member"]
+        street_id, = [row["id"] for row in streets if row["name"].removeprefix("вул. ") == address[0]]
+        params["streetId"] = street_id
+        if len(address) > 1:
+            params["buildingNames"] = address[1]
+
+    rows = directory("pw-accounts/building-groups", params)["buildingGroups"]
+    if {row["chergGpv"] for row in rows} != {group}:
         return None
-    days = parse_response(response.json(), group, today)
-    key = response.request.headers.get("x-debug-key")
-    if not key or not query.get("time"):
-        return None
-    if days.get(today) != NO_GPV and not any(set(slots) == set(SLOTS) for slots in days.values()):
-        return None
-    return {"key": key, "time": query["time"][0]}, days
+
+    # The TOE form encodes the same address in two formats.
+    path = "/".join(map(str, params.values()))
+    return {"time": path.replace("/", ""), "key": b64encode(path.encode()).decode()}
 
 
-def refresh(groups, today, verify, policy=None):
-    from playwright.sync_api import Error, sync_playwright
+def refresh(groups, today, verify):
+    cities = directory("pw_cities", {"pagination": "false", "otg.id": ""})["hydra:member"]
 
-    updates = {}
-    with sync_playwright() as pw:
-        executable = os.getenv("TOE_CHROMIUM_PATH") or shutil.which("chromium")
-        browser = pw.chromium.launch(executable_path=executable, headless=True)
+    def resolve(group):
         try:
-            page = browser.new_page(timezone_id="Europe/Kyiv")
-            page.set_default_timeout(7000)
-            failures = 0
-            for index, group in enumerate(groups):
-                try:
-                    candidate = lookup(page, group, today)
-                    failures = 0
-                    if candidate:
-                        creds, expected = candidate
-                        days = verify(group, today, creds)
-                        if days and days == expected:
-                            updates[group] = creds, days
-                            continue
-                    logger.warning("ТОЕ: не підтверджено графік групи %s", group)
-                except (Error, KeyError, ValueError, TypeError, AttributeError) as exc:
-                    logger.warning("ТОЕ: пошук групи %s не вдався (%s)", group, type(exc).__name__)
-                    failures += 1
-                    if failures >= 2 or page.is_closed():
-                        if policy:
-                            for skipped in groups[index + 1:]:
-                                policy.next_attempt[skipped] = time.monotonic() + 60
-                        logger.warning("ТОЕ: відкладаю решту груп до наступної перевірки")
-                        break
-        finally:
-            browser.close()
-    return updates
+            creds = lookup(group, cities)
+            if not creds:
+                logger.warning("ТОЕ: адреса не підтвердила групу %s", group)
+                return None
+            days = verify(group, today, creds)
+            if days and all(slots is None or slots == NO_GPV or set(slots) == set(SLOTS)
+                            for slots in days.values()) and any(days.values()):
+                return creds, days
+            logger.warning("ТОЕ: не підтверджено графік групи %s", group)
+        except (requests.RequestException, KeyError, ValueError, TypeError, AttributeError) as exc:
+            logger.warning("ТОЕ: пошук групи %s не вдався (%s)", group, type(exc).__name__)
+        return None
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return {g: result for g, result in zip(groups, pool.map(resolve, groups), strict=True) if result}
 
 
 class RefreshPolicy:

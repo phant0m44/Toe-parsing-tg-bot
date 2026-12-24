@@ -3,5 +3,4 @@ pyTelegramBotAPI>=4.15,<5
 python-dotenv>=1,<2
 requests>=2.31,<3
 tzdata
-playwright>=1.45,<2
 beautifulsoup4>=4.12,<5

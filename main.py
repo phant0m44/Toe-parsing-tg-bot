@@ -287,7 +287,7 @@ def fetch_ternopil_schedule(group_id, today, creds=None):
     try:
         response = requests.get(API_BASE, params=params,
                                 headers={**BASE_HEADERS, "X-debug-key": creds["key"]},
-                                timeout=20, allow_redirects=False)
+                                timeout=(3, 5), allow_redirects=False)
         if response.status_code in (401, 403):
             logger.warning("ТОЕ: запит групи %s відхилено (%s)", group_id, response.status_code)
             return {}
@@ -308,8 +308,7 @@ def load_ternopil(groups, today):
         data = dict(zip(groups, results, strict=True))
 
     retry = []
-    for group in sorted(data, key=lambda g: refresh_policy.next_attempt.get(g, 0)):
-        days = data[group]
+    for group, days in data.items():
         creds = GROUP_CREDS.get(group) or {}
         missing = not creds.get("key") or not creds.get("time")
         if AUTO_REFRESH and refresh_policy.due(group, days, missing):
@@ -322,7 +321,7 @@ def load_ternopil(groups, today):
 
     logger.info("ТОЕ: починаю пошук параметрів для %d груп", len(retry))
     try:
-        updates = toe_refresh.refresh(retry, today, fetch_ternopil_schedule, refresh_policy)
+        updates = toe_refresh.refresh(retry, today, fetch_ternopil_schedule)
         if updates:
             params = {g: creds for g, (creds, _) in updates.items()}
             GROUP_CREDS.update(params)
