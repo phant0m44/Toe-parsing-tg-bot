@@ -97,7 +97,7 @@ def lookup(page, group, today):
     return {"key": key, "time": query["time"][0]}, days
 
 
-def refresh(groups, today, verify):
+def refresh(groups, today, verify, policy=None):
     from playwright.sync_api import Error, sync_playwright
 
     updates = {}
@@ -106,10 +106,12 @@ def refresh(groups, today, verify):
         browser = pw.chromium.launch(executable_path=executable, headless=True)
         try:
             page = browser.new_page(timezone_id="Europe/Kyiv")
-            page.set_default_timeout(10000)
-            for group in groups:
+            page.set_default_timeout(7000)
+            failures = 0
+            for index, group in enumerate(groups):
                 try:
                     candidate = lookup(page, group, today)
+                    failures = 0
                     if candidate:
                         creds, expected = candidate
                         days = verify(group, today, creds)
@@ -119,7 +121,12 @@ def refresh(groups, today, verify):
                     logger.warning("ТОЕ: не підтверджено графік групи %s", group)
                 except (Error, KeyError, ValueError, TypeError, AttributeError) as exc:
                     logger.warning("ТОЕ: пошук групи %s не вдався (%s)", group, type(exc).__name__)
-                    if page.is_closed():
+                    failures += 1
+                    if failures >= 2 or page.is_closed():
+                        if policy:
+                            for skipped in groups[index + 1:]:
+                                policy.next_attempt[skipped] = time.monotonic() + 60
+                        logger.warning("ТОЕ: відкладаю решту груп до наступної перевірки")
                         break
         finally:
             browser.close()
@@ -141,6 +148,6 @@ class RefreshPolicy:
         self.failures[group] = count
         now = time.monotonic()
         if (missing_key or count >= 2) and now >= self.next_attempt.get(group, 0):
-            self.next_attempt[group] = now + 3600
+            self.next_attempt[group] = now + (300 if missing_key else 3600)
             return True
         return False

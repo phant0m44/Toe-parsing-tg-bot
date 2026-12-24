@@ -99,7 +99,7 @@ REGIONS_CONFIG = {
     "kyiv-city":       {"name": "🏙️ м. Київ",          "region_id": 26},
 }
 
-bot = telebot.TeleBot(BOT_TOKEN)
+bot = telebot.TeleBot(BOT_TOKEN, num_threads=6)
 schedules_cache = ScheduleCache()
 
 # Database worker
@@ -302,12 +302,14 @@ def fetch_ternopil_schedule(group_id, today, creds=None):
 
 
 def load_ternopil(groups, today):
+    started = time.monotonic()
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
         results = pool.map(lambda g: fetch_ternopil_schedule(g, today), groups)
         data = dict(zip(groups, results, strict=True))
 
     retry = []
-    for group, days in data.items():
+    for group in sorted(data, key=lambda g: refresh_policy.next_attempt.get(g, 0)):
+        days = data[group]
         creds = GROUP_CREDS.get(group) or {}
         missing = not creds.get("key") or not creds.get("time")
         if AUTO_REFRESH and refresh_policy.due(group, days, missing):
@@ -315,10 +317,12 @@ def load_ternopil(groups, today):
         if days is None:
             data[group] = {}
     if not retry:
+        logger.info("ТОЕ: перевірено %d груп за %.1f с", len(groups), time.monotonic() - started)
         return data
 
+    logger.info("ТОЕ: починаю пошук параметрів для %d груп", len(retry))
     try:
-        updates = toe_refresh.refresh(retry, today, fetch_ternopil_schedule)
+        updates = toe_refresh.refresh(retry, today, fetch_ternopil_schedule, refresh_policy)
         if updates:
             params = {g: creds for g, (creds, _) in updates.items()}
             GROUP_CREDS.update(params)
@@ -328,6 +332,8 @@ def load_ternopil(groups, today):
             logger.info("ТОЕ: оновлено параметри груп %s", ", ".join(updates))
     except Exception as exc:
         logger.warning("ТОЕ: помилка оновлення параметрів (%s)", type(exc).__name__)
+    logger.info("ТОЕ: отримано дані для %d з %d груп за %.1f с",
+                sum(bool(days) for days in data.values()), len(groups), time.monotonic() - started)
     return data
 
 
@@ -440,11 +446,57 @@ def load_schedules(region, groups, today):
     return data
 
 
-def get_cached_schedule(region, group_id):
+# Slow sources must not occupy Telegram workers.
+region_workers = {r: concurrent.futures.ThreadPoolExecutor(max_workers=1) for r in REGIONS_CONFIG}
+reply_workers = concurrent.futures.ThreadPoolExecutor(max_workers=6)
+pending_requests = set()
+request_lock = threading.Lock()
+
+
+def request_schedule(region, groups, user_id=None, reply=None, action=None):
+    today = datetime.now(KYIV_TZ).date()
+    key = region, tuple(groups), user_id, action, today
+    with request_lock:
+        if key in pending_requests:
+            return True
+        if region not in region_workers or not any(schedules_cache.due(region, g, today) for g in groups):
+            return False
+        pending_requests.add(key)
+
+    def finish():
+        try:
+            if reply and source_selection(user_id) == selection:
+                reply()
+        except Exception:
+            logger.exception("Помилка відповіді для %s", region)
+        finally:
+            with request_lock:
+                pending_requests.discard(key)
+
+    def load():
+        try:
+            schedules_cache.refresh(region, groups, datetime.now(KYIV_TZ).date(), load_schedules)
+        except Exception:
+            logger.exception("Помилка завантаження для %s", region)
+        finally:
+            reply_workers.submit(finish)
+
+    try:
+        selection = source_selection(user_id) if reply else None
+        region_workers[region].submit(load)
+    except Exception:
+        with request_lock:
+            pending_requests.discard(key)
+        raise
+    return True
+
+
+def get_cached_schedule(region, group_id, refresh=True):
     today = datetime.now(KYIV_TZ).date()
     if region not in REGIONS_CONFIG or group_id not in supported_groups(region):
         return None
-    schedules_cache.refresh(region, [group_id], today, load_schedules)
+    if refresh:
+        schedules_cache.refresh(region, [group_id], today, load_schedules)
     # The request may finish after midnight.
     today = datetime.now(KYIV_TZ).date()
     tomorrow = today + timedelta(days=1)
@@ -788,10 +840,13 @@ def check_my_sources(call):
         return bot.answer_callback_query(call.id, "Оберіть область і групу через /start")
     bot.answer_callback_query(call.id, "Перевіряю графік групи")
     region, group = selection
+    if not request_schedule(region, [group], chat_id, lambda: report_sources(chat_id, region, group), "sources"):
+        report_sources(chat_id, region, group)
+
+
+def report_sources(chat_id, region, group):
     chain = sources.providers(region, REGIONAL_FILES)
     try:
-        today = datetime.now(KYIV_TZ).date()
-        schedules_cache.refresh(region, [group], today, load_schedules)
         today = datetime.now(KYIV_TZ).date()
         snapshot = {}
         priorities = {}
@@ -887,7 +942,7 @@ def callback_set_group(call):
             parse_mode="HTML"
         )
         if user_data[2]:
-            get_cached_schedule(region, group_id)
+            request_schedule(region, [group_id])
     except Exception:
         logger.exception("Помилка вибору групи")
 
@@ -896,43 +951,52 @@ def callback_show_tomorrow(call):
     try:
         user_id = call.message.chat.id
         udata = db_get_user(user_id)
-        if not udata: 
-            return
-            
+        if not udata or not udata[1]:
+            return bot.answer_callback_query(call.id, "Спочатку оберіть групу")
         region, group_id = udata[0], udata[1]
-        cached = get_cached_schedule(region, group_id)
+        bot.answer_callback_query(call.id)
+        if not request_schedule(region, [group_id], user_id, lambda: show_tomorrow(user_id, region, group_id), "tomorrow"):
+            show_tomorrow(user_id, region, group_id)
+    except Exception:
+        logger.exception("Помилка запиту графіка на завтра")
+
+
+def show_tomorrow(user_id, region, group_id):
+    try:
+        cached = get_cached_schedule(region, group_id, refresh=False)
         if group_id not in get_groups_for_region(region) and not (cached and (cached["today"] or cached["tomorrow"])):
-            bot.answer_callback_query(call.id)
             return bot.send_message(user_id, "Для збереженої групи немає даних. Оберіть свою групу:",
                                     reply_markup=groups_kb(region))
 
         if cached and cached.get("tomorrow") == {}:
-            return bot.answer_callback_query(call.id, "Екстрені відключення. Графік на завтра недоступний.")
+            return bot.send_message(user_id, "Екстрені відключення. Графік на завтра недоступний.")
         if cached and cached.get('tomorrow'):
             text = format_schedule_list(cached['tomorrow'], region)
             bot.send_message(
-                call.message.chat.id, 
+                user_id,
                 f"📅 <b>Графік на завтра ({cached['tomorrow_date']}):</b>\n\n{text}",
                 parse_mode="HTML"
             )
-            bot.answer_callback_query(call.id)
         else: 
-            bot.answer_callback_query(call.id, "Графіка на завтра ще немає")
+            bot.send_message(user_id, "Графіка на завтра ще немає")
     except Exception:
         logger.exception("Помилка показу графіка на завтра")
 
 @bot.message_handler(func=lambda message: message.text == "📅 Отримати графік")
-def send_schedule(message):
+def send_schedule(message, ready=False):
     try:
         user_id = message.chat.id
-        db_update_user_activity(user_id, message.from_user.username)
+        if not ready:
+            db_update_user_activity(user_id, message.from_user.username)
         
         udata = db_get_user(user_id)
         if not udata or not udata[1]: 
             return bot.send_message(user_id, "Спочатку натисніть /start")
             
         region, group_id = udata[0], udata[1]
-        cached = get_cached_schedule(region, group_id)
+        if not ready and request_schedule(region, [group_id], user_id, lambda: send_schedule(message, ready=True), "send_schedule"):
+            return bot.send_chat_action(user_id, "typing")
+        cached = get_cached_schedule(region, group_id, refresh=False)
         if group_id not in get_groups_for_region(region) and not (cached and (cached["today"] or cached["tomorrow"])):
             return bot.send_message(user_id, "Для збереженої групи немає даних. Оберіть свою групу:",
                                     reply_markup=groups_kb(region))
@@ -974,17 +1038,20 @@ def send_schedule(message):
         logger.error(f"Send schedule error: {e}")
 
 @bot.message_handler(func=lambda message: message.text == "💡 Стан")
-def send_status(message):
+def send_status(message, ready=False):
     try:
         user_id = message.chat.id
-        db_update_user_activity(user_id, message.from_user.username)
+        if not ready:
+            db_update_user_activity(user_id, message.from_user.username)
         
         udata = db_get_user(user_id)
         if not udata or not udata[1]: 
             return bot.send_message(user_id, "Спочатку оберіть групу через /start")
             
         region, group_id = udata[0], udata[1]
-        cached = get_cached_schedule(region, group_id)
+        if not ready and request_schedule(region, [group_id], user_id, lambda: send_status(message, ready=True), "send_status"):
+            return bot.send_chat_action(user_id, "typing")
+        cached = get_cached_schedule(region, group_id, refresh=False)
         if group_id not in get_groups_for_region(region) and not (cached and (cached["today"] or cached["tomorrow"])):
             return bot.send_message(user_id, "Для збереженої групи немає даних. Оберіть свою групу:",
                                     reply_markup=groups_kb(region))
@@ -1009,24 +1076,23 @@ def send_status(message):
         logger.exception("Помилка відображення стану")
 
 @bot.message_handler(func=lambda message: message.text == "📊 Загальний графік")
-def send_chart(message):
+def send_chart(message, ready=False):
     try:
         user_id = message.chat.id
-        db_update_user_activity(user_id, message.from_user.username)
+        if not ready:
+            db_update_user_activity(user_id, message.from_user.username)
         
         udata = db_get_user(user_id)
         if not udata or not udata[0]: 
             return bot.send_message(user_id, "Спочатку натисніть /start")
         
         region = udata[0]
-        bot.send_chat_action(user_id, 'upload_photo')
-        
         groups = get_groups_for_region(region)
         if not groups: 
             return bot.send_message(user_id, "❌ Немає груп для цієї області.")
         
-        today = datetime.now(KYIV_TZ).date()
-        schedules_cache.refresh(region, groups, today, load_schedules)
+        if not ready and request_schedule(region, groups, user_id, lambda: send_chart(message, ready=True), "send_chart"):
+            return bot.send_chat_action(user_id, "typing")
         today = datetime.now(KYIV_TZ).date()
         for day in (today, today + timedelta(days=1)):
             schedules = {g: schedules_cache.get(region, g, day) for g in groups}
@@ -1113,7 +1179,7 @@ def toggle_notifications(call):
         if ns:
             user = db_get_user(call.message.chat.id)
             if user and user[1]:
-                get_cached_schedule(user[0], user[1])
+                request_schedule(user[0], [user[1]])
     except Exception:
         logger.exception("Помилка оновлення кнопок сповіщень")
 

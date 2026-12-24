@@ -107,15 +107,15 @@ class ScheduleCache:
             return None
         return slots if age < MAX_AGE else None
 
-    def refresh(self, region, groups, today, loader, force=False):
-        def due(group):
-            last_day, deadline = self._attempts.get((region, group), (None, 0))
-            return last_day != today or time.monotonic() >= deadline
+    def due(self, region, group, today):
+        last_day, deadline = self._attempts.get((region, group), (None, 0))
+        return last_day != today or time.monotonic() >= deadline
 
-        if not force and not any(due(g) for g in groups):
+    def refresh(self, region, groups, today, loader, force=False):
+        if not force and not any(self.due(region, g, today) for g in groups):
             return
         with self._locks[region]:
-            needed = [g for g in groups if force or due(g)]
+            needed = [g for g in groups if force or self.due(region, g, today)]
             if not needed:
                 return
             loaded = loader(region, needed, today)
