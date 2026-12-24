@@ -1234,29 +1234,51 @@ def admin_send_broadcast(message):
             return
         msg_text = parts[1]
         users = db_get_all_users_with_groups()
-        bot.reply_to(message, f"⏳ Розсилка на {len(users)} користувачів...")
+        total = len(users)
+        if not total:
+            logger.info("Розсилка: немає отримувачів")
+            return bot.reply_to(message, "Немає отримувачів для розсилки.")
+
+        status = bot.reply_to(message, f"⏳ Розсилка 0/{total} (0%)")
+        logger.info("Розсилка 0/%d (0%%)", total)
+        last_update = time.monotonic()
         success = blocked = failed = 0
-        
-        for user_id, _, _ in users:
+
+        for done, (user_id, _, _) in enumerate(users, 1):
             try:
                 bot.send_message(user_id, msg_text, parse_mode="HTML")
                 success += 1
                 time.sleep(1.05)
             except Exception as e:
-                if getattr(e, "error_code", None) != 403:
+                if getattr(e, "error_code", None) == 403:
+                    blocked += 1
+                    with database.write(DB_FILE) as conn:
+                        conn.execute("UPDATE users SET is_active=0 WHERE user_id=?", (user_id,))
+                else:
                     failed += 1
                     logger.warning("Помилка розсилки: %s", type(e).__name__)
-                    continue
-                blocked += 1
-                with database.write(DB_FILE) as conn:
-                    conn.execute("UPDATE users SET is_active=0 WHERE user_id=?", (user_id,))
 
-        bot.send_message(
-            message.chat.id,
-            f"🏁 Розсилку завершено!\n✅ Отримали: {success}\n💀 Заблокували: {blocked}\n⚠️ Помилки: {failed}"
-        )
+            if done < total and time.monotonic() - last_update < 5:
+                continue
+            percent = 100 if done == total else min(99, round(done * 100 / total))
+            progress = f"{done}/{total} ({percent}%)"
+            logger.info("Розсилка %s | отримали %d, заблокували %d, помилки %d",
+                        progress, success, blocked, failed)
+            text = f"⏳ Розсилка {progress}"
+            if done == total:
+                text = (f"🏁 Розсилку завершено! {progress}\n"
+                        f"✅ Отримали: {success}\n💀 Заблокували: {blocked}\n⚠️ Помилки: {failed}")
+            try:
+                bot.edit_message_text(text, chat_id=message.chat.id, message_id=status.message_id)
+            except Exception as exc:
+                logger.warning("Не вдалося оновити прогрес розсилки: %s", type(exc).__name__)
+                if done == total:
+                    bot.send_message(message.chat.id, text)
+            last_update = time.monotonic()
     except Exception as e:
+        logger.error("Розсилку перервано: %s", type(e).__name__)
         bot.reply_to(message, f"❌ Помилка: {e}")
+
 
 @bot.message_handler(commands=['stats'])
 def admin_stats(message):
