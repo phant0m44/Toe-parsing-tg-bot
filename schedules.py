@@ -93,6 +93,10 @@ class ScheduleCache:
         self._days = {}
         self._attempts = {}
 
+    def waiting(self, region, group, day):
+        record = self._days.get((region, group), {}).get(day)
+        return bool(record and record[1] is None and time.monotonic() - record[0] < REFRESH_SECONDS)
+
     def inactive(self, region, group, day):
         record = self._days.get((region, group), {}).get(day)
         return bool(record and record[1] == NO_GPV and time.monotonic() - record[0] < REFRESH_SECONDS)
@@ -126,9 +130,9 @@ class ScheduleCache:
                 for day in (today, today + timedelta(days=1)):
                     slots = loaded.get(group, {}).get(day)
                     # An empty schedule explicitly suspends planned outages.
-                    if slots is not None:
+                    if day in loaded.get(group, {}):
                         snapshot[day] = now, slots, True
-                    elif day not in loaded.get(group, {}) and self.get(region, group, day):
+                    elif self.get(region, group, day):
                         # Keep the original cache timestamp on failure.
                         fetched_at, old_slots, _ = self._days[key][day]
                         snapshot[day] = fetched_at, old_slots, False

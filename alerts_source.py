@@ -102,6 +102,10 @@ def fill_missing(region, data, today):
 
     if need_today:
         add_day(page, today)
+        if (page.title and today.strftime("%d.%m.%Y") in page.title.get_text()
+                and page.find(string=re.compile(r"На сьогодні поки немає данн?их", re.I))):
+            for days in data.values():
+                days.setdefault(today, None)
     tomorrow_url = f"{url}{tomorrow}.html"
     if need_tomorrow and any(urljoin(url, a["href"]) == tomorrow_url for a in page.select("a[href]")):
         next_page = get_page(tomorrow_url)

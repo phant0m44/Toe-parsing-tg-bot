@@ -382,6 +382,10 @@ def check_sources(region, data, priorities, today):
             for day, slots in list(days.items()):
                 key = group, day.isoformat()
                 priority = priorities.get((group, day), 2)
+                if slots is None and priority == 2:
+                    if key in saved:
+                        del days[day]
+                    continue
                 version = schedule_version(slots)
                 previous = saved.get(key)
                 if previous and previous[0] < priority and slots:
@@ -490,6 +494,12 @@ def request_schedule(region, groups, user_id=None, reply=None, action=None):
     return True
 
 
+def missing_schedule(region, group, day):
+    if schedules_cache.waiting(region, group, day):
+        return "⏳ Графік на сьогодні ще не опубліковано. Перевірте пізніше."
+    return "⏳ Поки не вдалося отримати графік на сьогодні. Перевірте пізніше."
+
+
 def get_cached_schedule(region, group_id, refresh=True):
     today = datetime.now(KYIV_TZ).date()
     if region not in REGIONS_CONFIG or group_id not in supported_groups(region):
@@ -550,61 +560,20 @@ def create_lightning_icon(size=24):
 def get_bot_username():
     return "@ToeElectricity_bot"
 
-def add_diagonal_watermark(image, watermark_text):
-    watermark_image = Image.new('RGBA', image.size, (0, 0, 0, 0))
-    draw = ImageDraw.Draw(watermark_image)
-    width, height = image.size
-    
-    fonts = ["arialbd.ttf", "Segoe UI Bold.ttf", "DejaVuSans-Bold.ttf", "arial.ttf"]
-    font_size = 60
-    watermark_font = None
-    for f in fonts:
-        try:
-            watermark_font = ImageFont.truetype(f, font_size)
-            break
-        except OSError:
-            pass
-            
-    if watermark_font is None:
-        watermark_font = ImageFont.load_default()
-        
-    color = (120, 120, 120, 45)
-    text_width = int(draw.textlength(watermark_text, font=watermark_font))
-    text_height = font_size + 20
-    text_image = Image.new('RGBA', (text_width, text_height), (0, 0, 0, 0))
-    text_draw = ImageDraw.Draw(text_image)
-    text_draw.text((0, 0), watermark_text, font=watermark_font, fill=color)
-    
-    rotated_text_image = text_image.rotate(45, resample=Image.Resampling.BICUBIC, expand=True)
-    r_width, r_height = rotated_text_image.size
-    
-    x = (width - r_width) // 2
-    y = (height - r_height) // 2
-    watermark_image.paste(rotated_text_image, (x, y), rotated_text_image)
-    
-    small_font_size = 35
-    small_font = None
-    for f in fonts:
-        try:
-            small_font = ImageFont.truetype(f, small_font_size)
-            break
-        except OSError:
-            pass
-            
-    if small_font is None:
-        small_font = ImageFont.load_default()
-        
-    text_width_sm = int(draw.textlength(watermark_text, font=small_font))
-    text_image_sm = Image.new('RGBA', (text_width_sm, small_font_size + 20), (0, 0, 0, 0))
-    text_draw_sm = ImageDraw.Draw(text_image_sm)
-    text_draw_sm.text((0, 0), watermark_text, font=small_font, fill=color)
-    rotated_sm = text_image_sm.rotate(45, resample=Image.Resampling.BICUBIC, expand=True)
-    
-    watermark_image.paste(rotated_sm, (50, height - rotated_sm.height - 50), rotated_sm)
-    watermark_image.paste(rotated_sm, (width - rotated_sm.width - 50, 50), rotated_sm)
-    
-    image.alpha_composite(watermark_image)
-    
+def add_diagonal_watermark(image, text, font, top, bottom):
+    box = font.getbbox(text)
+    label = Image.new("RGBA", (box[2] - box[0] + 4, box[3] - box[1] + 4))
+    draw = ImageDraw.Draw(label)
+    draw.text((2 - box[0], 2 - box[1]), text, font=font, fill=(38, 45, 66, 53),
+              stroke_width=1, stroke_fill=(255, 255, 255, 65))
+    label = label.rotate(34, resample=Image.Resampling.BICUBIC, expand=True)
+    rows = max(1, round((bottom - top) / 450))
+    for row in range(rows):
+        center = top + int((row + 0.5) * (bottom - top) / rows)
+        for x, offset in ((225, -75), (440, 0), (655, 75)):
+            image.alpha_composite(label, (x - label.width // 2, center + offset - label.height // 2))
+
+
 def generate_general_schedule_chart(region, day, schedules):
     groups = get_groups_for_region(region)
 
@@ -615,7 +584,7 @@ def generate_general_schedule_chart(region, day, schedules):
     col_w = 30          
     left_margin = 80
     right_margin = 35   
-    top_margin = 125    
+    top_margin = 95
     bottom_margin = 35
     
     width = left_margin + 24 * col_w + right_margin
@@ -656,7 +625,6 @@ def generate_general_schedule_chart(region, day, schedules):
 
     draw.text((15, 15), f"{clean_rname}   {date_ua}", font=font_hdr_bold, fill=C_TEXT)
     draw.text((15, 45), "Розклад відключень на день", font=font_hdr_bold, fill=C_TEXT)
-    draw.text((15, 75), "Сірий - немає даних, помаранчевий - можливе вимкнення", font=font_hdr, fill=C_TEXT)
 
     bot_title = "СвітлоГрафіки" 
     bot_user = get_bot_username()
@@ -735,7 +703,7 @@ def generate_general_schedule_chart(region, day, schedules):
     draw.text((15, top_margin - 20), "Група ↓", font=font_sm, fill=C_SUBTEXT)
     draw.text((15, height - bottom_margin + 8), "Група ↑", font=font_sm, fill=C_SUBTEXT)
 
-    add_diagonal_watermark(img, bot_user)
+    add_diagonal_watermark(img, bot_user, get_font(32, bold=True), top_margin, height - bottom_margin)
 
     img = img.convert('RGB')
     buf = io.BytesIO()
@@ -1027,12 +995,12 @@ def send_schedule(message, ready=False):
             markup.add(types.InlineKeyboardButton(f"➡️ Графік на завтра ({cached['tomorrow_date']})", callback_data=f"show_tomorrow_{group_id}"))
             bot.send_message(
                 user_id, 
-                f"<i>{rname}, Група {group_id}</i>\n\n❌ Графіка на сьогодні немає. На завтра вже є.",
+                f"<i>{rname}, Група {group_id}</i>\n\n⏳ Графіка на сьогодні поки немає. На завтра вже є.",
                 parse_mode="HTML", 
                 reply_markup=markup
             )
         else: 
-            bot.send_message(user_id, "❌ Графік зараз недоступний.")
+            bot.send_message(user_id, missing_schedule(region, group_id, datetime.now(KYIV_TZ).date()))
     except Exception as e: 
         logger.error(f"Send schedule error: {e}")
 
@@ -1070,7 +1038,7 @@ def send_status(message, ready=False):
                 parse_mode="HTML"
             )
         else: 
-            bot.send_message(user_id, "Поки немає даних.")
+            bot.send_message(user_id, missing_schedule(region, group_id, datetime.now(KYIV_TZ).date()))
     except Exception:
         logger.exception("Помилка відображення стану")
 
@@ -1102,7 +1070,7 @@ def send_chart(message, ready=False):
                 return bot.send_message(user_id, NO_GPV)
             if schedules_cache.get(region, udata[1], today) == {}:
                 return bot.send_message(user_id, "🚨 Діють екстрені відключення. Плановий графік не діє.")
-            return bot.send_message(user_id, "Немає даних для графіка.")
+            return bot.send_message(user_id, missing_schedule(region, udata[1], today))
 
         label = "сьогодні" if day == today else "завтра"
         buf = generate_general_schedule_chart(region, day, schedules)
