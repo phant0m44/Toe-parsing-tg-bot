@@ -4,10 +4,11 @@ import os
 import shutil
 import tempfile
 import time
+from datetime import timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from schedules import SLOTS, parse_ternopil
+from schedules import NO_GPV, SLOTS, parse_ternopil
 
 logger = logging.getLogger(__name__)
 SITE = "https://poweron.toe.com.ua"
@@ -59,6 +60,14 @@ def save_updates(updates):
         tmp.unlink(missing_ok=True)
 
 
+def parse_response(payload, group, today):
+    items = payload["hydra:member"]
+    if (payload.get("@context") == "/api/contexts/ActualGpvGraph"
+            and payload.get("hydra:totalItems") == 0 and items in (None, [])):
+        return {today: NO_GPV, today + timedelta(days=1): None}
+    return parse_ternopil(items, group, today)
+
+
 def lookup(page, group, today):
     landing = page.goto(SITE, wait_until="domcontentloaded")
     if not landing or not landing.ok:
@@ -79,11 +88,13 @@ def lookup(page, group, today):
     query = parse_qs(urlsplit(response.url).query)
     if response.status != 200 or query.get("group[]") != [group]:
         return None
-    days = parse_ternopil(response.json()["hydra:member"], group, today)
+    days = parse_response(response.json(), group, today)
     key = response.request.headers.get("x-debug-key")
-    if not key or not query.get("time") or set(days.get(today, {})) != set(SLOTS):
+    if not key or not query.get("time"):
         return None
-    return {"key": key, "time": query["time"][0]}, days[today]
+    if days.get(today) != NO_GPV and not any(set(slots) == set(SLOTS) for slots in days.values()):
+        return None
+    return {"key": key, "time": query["time"][0]}, days
 
 
 def refresh(groups, today, verify):
@@ -102,7 +113,7 @@ def refresh(groups, today, verify):
                     if candidate:
                         creds, expected = candidate
                         days = verify(group, today, creds)
-                        if days and days.get(today) == expected:
+                        if days and days == expected:
                             updates[group] = creds, days
                             continue
                     logger.warning("ТОЕ: не підтверджено графік групи %s", group)

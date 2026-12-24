@@ -93,7 +93,10 @@ def bulletin_rows(lines):
             return {}
         intervals = re.sub(r"\s+", "", intervals)
         intervals = re.sub(r"(?<![\d:])(\d{1,2})(?![\d:])", lambda m: f"{int(m[1]):02}:00", intervals)
-        rows[group] = parse_intervals(intervals)
+        slots = parse_intervals(intervals)
+        if not slots:
+            return {}
+        rows[group] = slots
     return rows
 
 
@@ -119,9 +122,13 @@ def cherkasy(page, day):
 def telegram_rows(page, day, region):
     for post in reversed(page.select(".tgme_widget_message")):
         body = post.select_one(".tgme_widget_message_text")
-        if not body or not post.time:
+        stamp = post.select_one("time[datetime]")
+        if not body or not stamp:
             continue
-        published = datetime.fromisoformat(post.time["datetime"]).astimezone(KYIV_TZ).date()
+        try:
+            published = datetime.fromisoformat(stamp["datetime"]).astimezone(KYIV_TZ).date()
+        except ValueError:
+            continue
         if (day - published).days not in (0, 1):
             continue
         text = body.get_text("\n", strip=True)

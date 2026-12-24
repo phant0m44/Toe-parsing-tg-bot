@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 KYIV_TZ = ZoneInfo("Europe/Kyiv")
+NO_GPV = "🟢 За даними ТОЕ, зараз погодинні вимкнення не застосовуються."
 HALF_HOUR = 1800
 REFRESH_SECONDS = 15 * 60
 MAX_AGE = 60 * 60
@@ -92,9 +93,13 @@ class ScheduleCache:
         self._days = {}
         self._attempts = {}
 
+    def inactive(self, region, group, day):
+        record = self._days.get((region, group), {}).get(day)
+        return bool(record and record[1] == NO_GPV and time.monotonic() - record[0] < REFRESH_SECONDS)
+
     def get(self, region, group, day, *, confirmed=False):
         record = self._days.get((region, group), {}).get(day)
-        if not record:
+        if not record or record[1] == NO_GPV:
             return None
         fetched_at, slots, latest = record
         age = time.monotonic() - fetched_at

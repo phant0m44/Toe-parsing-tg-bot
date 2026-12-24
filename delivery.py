@@ -2,6 +2,8 @@ import logging
 import sqlite3
 import time
 
+import database
+
 logger = logging.getLogger(__name__)
 
 
@@ -87,7 +89,7 @@ def handle_error(conn, row, exc, stamp):
 
 
 def deliver(db, bot, now, reminder):
-    with sqlite3.connect(db) as conn:
+    with database.connect(db) as conn:
         conn.row_factory = sqlite3.Row
         while True:
             current = now()
@@ -101,21 +103,25 @@ def deliver(db, bot, now, reminder):
                 return
             uid, region, group = row["user_id"], row["region"], row["group_id"]
             message = pending_message(conn, row, current, reminder)
-            retry = False
+            error = None
             if message:
                 try:
                     bot.send_message(uid, message, parse_mode="HTML")
                 except Exception as exc:
-                    retry = handle_error(conn, row, exc, now().timestamp())
-                else:
+                    error = exc
+
+            with database.write_lock, conn:
+                retry = False
+                if error is not None:
+                    retry = handle_error(conn, row, error, now().timestamp())
+                elif message:
                     if row["event_time"]:
                         conn.execute("INSERT OR IGNORE INTO sent_alerts VALUES (?,?,?,?)",
                                      (uid, region, group, row["event_time"]))
                     else:
                         conn.execute("INSERT OR REPLACE INTO schedule_versions VALUES (?,?,?,?,?)",
                                      (region, group, row["day"], uid, row["version"]))
-            if not retry:
-                conn.execute("DELETE FROM outbox WHERE id=? AND version=?", (row["id"], row["version"]))
-            conn.commit()
+                if not retry:
+                    conn.execute("DELETE FROM outbox WHERE id=? AND version=?", (row["id"], row["version"]))
             if message:
                 time.sleep(0.04)

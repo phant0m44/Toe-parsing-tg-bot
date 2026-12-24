@@ -19,6 +19,7 @@ from PIL import Image, ImageDraw, ImageFont
 from telebot import types
 
 import alerts_source
+import database
 import delivery
 import official
 import sources
@@ -30,7 +31,7 @@ from schedules import (
     current_status,
     normalize_code,
     parse_regional_json,
-    parse_ternopil,
+    NO_GPV,
     upcoming_alert,
 )
 
@@ -105,7 +106,8 @@ schedules_cache = ScheduleCache()
 
 def init_db():
     try:
-        with sqlite3.connect(DB_FILE) as conn:
+        with database.write(DB_FILE) as conn:
+            conn.execute("PRAGMA journal_mode=WAL").fetchone()
             cursor = conn.cursor()
             cursor.execute('''
                 CREATE TABLE IF NOT EXISTS users (
@@ -141,14 +143,13 @@ def init_db():
                 )
             """)
             delivery.init(conn)
-            conn.commit()
     except sqlite3.Error as e:
         logger.critical(f"Database error: {e}")
         raise
 
 def db_update_user_activity(user_id, username=None):
     try:
-        with sqlite3.connect(DB_FILE) as conn:
+        with database.write(DB_FILE) as conn:
             cursor = conn.cursor()
             now = datetime.now(KYIV_TZ).isoformat()
             cursor.execute("SELECT user_id, username FROM users WHERE user_id = ?", (user_id,))
@@ -170,13 +171,12 @@ def db_update_user_activity(user_id, username=None):
                     "INSERT INTO users (user_id, username, is_active, last_activity, notifications) VALUES (?,?,1,?,1)", 
                     (user_id, username, now)
                 )
-            conn.commit()
     except sqlite3.Error as e:
         logger.error(f"Error updating user activity: {e}")
 
 def db_set_region(user_id, region, username=None):
     try:
-        with sqlite3.connect(DB_FILE) as conn:
+        with database.write(DB_FILE) as conn:
             cursor = conn.cursor()
             now = datetime.now(KYIV_TZ).isoformat()
             
@@ -195,13 +195,12 @@ def db_set_region(user_id, region, username=None):
                     "UPDATE users SET region=?, group_id=NULL, is_active=1, last_activity=? WHERE user_id=?", 
                     (region, now, user_id)
                 )
-            conn.commit()
     except sqlite3.Error as e:
         logger.error(f"Error setting region: {e}")
 
 def db_set_group(user_id, group_id, username=None):
     try:
-        with sqlite3.connect(DB_FILE) as conn:
+        with database.write(DB_FILE) as conn:
             cursor = conn.cursor()
             now = datetime.now(KYIV_TZ).isoformat()
             
@@ -217,13 +216,12 @@ def db_set_group(user_id, group_id, username=None):
                     "VALUES (?, COALESCE((SELECT region FROM users WHERE user_id=?),'ternopil'), ?, COALESCE((SELECT notifications FROM users WHERE user_id=?),1), 1, ?)", 
                     (user_id, user_id, group_id, user_id, now)
                 )
-            conn.commit()
     except sqlite3.Error as e:
         logger.error(f"Error setting group: {e}")
 
 def db_get_user(user_id):
     try:
-        with sqlite3.connect(DB_FILE) as conn:
+        with database.connect(DB_FILE) as conn:
             cursor = conn.cursor()
             return cursor.execute("SELECT region, group_id, notifications FROM users WHERE user_id=?", (user_id,)).fetchone()
     except sqlite3.Error:
@@ -232,13 +230,12 @@ def db_get_user(user_id):
 
 def db_toggle_notification(user_id):
     try:
-        with sqlite3.connect(DB_FILE) as conn:
+        with database.write(DB_FILE) as conn:
             cursor = conn.cursor()
             res = cursor.execute("SELECT notifications FROM users WHERE user_id=?", (user_id,)).fetchone()
             
             new_status = 0 if res and res[0] == 1 else 1
             cursor.execute("UPDATE users SET notifications=? WHERE user_id=?", (new_status, user_id))
-            conn.commit()
             return new_status
     except sqlite3.Error:
         logger.exception("Помилка зміни налаштувань")
@@ -246,7 +243,7 @@ def db_toggle_notification(user_id):
 
 def db_get_all_users_with_groups():
     try:
-        with sqlite3.connect(DB_FILE) as conn:
+        with database.connect(DB_FILE) as conn:
             cursor = conn.cursor()
             return cursor.execute("SELECT user_id, region, group_id FROM users WHERE notifications=1 AND is_active=1 AND group_id IS NOT NULL").fetchall()
     except sqlite3.Error:
@@ -279,11 +276,11 @@ def fetch_ternopil_schedule(group_id, today, creds=None):
     if creds is None:
         creds = GROUP_CREDS.get(group_id)
     if not creds or not creds.get("key") or not creds.get("time"):
-        logger.warning("ТОЕ: бракує параметрів групи %s", group_id)
+        logger.log(logging.DEBUG if AUTO_REFRESH else logging.WARNING, "ТОЕ: бракує параметрів групи %s", group_id)
         return {}
     params = {
-        "before": f"{today + timedelta(days=2)}T00:00:00+00:00",
-        "after": f"{today - timedelta(days=1)}T00:00:00+00:00",
+        "before": f"{today + timedelta(days=1)}T00:00:00+00:00",
+        "after": f"{today - timedelta(days=1)}T12:00:00+00:00",
         "group[]": group_id,
         "time": creds["time"],
     }
@@ -295,8 +292,7 @@ def fetch_ternopil_schedule(group_id, today, creds=None):
             logger.warning("ТОЕ: запит групи %s відхилено (%s)", group_id, response.status_code)
             return {}
         response.raise_for_status()
-        items = response.json()["hydra:member"]
-        result = parse_ternopil(items, group_id, today)
+        result = toe_refresh.parse_response(response.json(), group_id, today)
         if not result:
             logger.warning("ТОЕ: немає даних з точним номером групи %s за %s або завтра", group_id, today)
         return result
@@ -372,7 +368,7 @@ def schedule_version(slots):
 
 
 def check_sources(region, data, priorities, today):
-    with sqlite3.connect(DB_FILE) as conn:
+    with database.write(DB_FILE) as conn:
         conn.execute("DELETE FROM schedule_sources WHERE day < ?", (today.isoformat(),))
         saved = {(group, day): (priority, version) for group, day, priority, version in conn.execute(
             "SELECT group_id, day, priority, version FROM schedule_sources WHERE region=?", (region,)
@@ -401,11 +397,19 @@ def load_schedules(region, groups, today):
         return {}
 
     if region == "ternopil":
-        return load_ternopil(groups, today)
+        data = load_ternopil(groups, today)
+        inactive = [(region, g) for g, days in data.items() if days.get(today) == NO_GPV]
+        if inactive:
+            with database.write(DB_FILE) as conn:
+                conn.executemany("DELETE FROM outbox WHERE region=? AND group_id=?", inactive)
+        return data
 
     expected = set(get_groups_for_region(region))
     groups = expected.union(groups)
-    direct = official.complete_days(official.fetch(region, expected, today), expected, today)
+    direct = official.fetch(region, expected, today)
+    # Both operator channels must agree, even when some groups are omitted.
+    if region != "kirovohrad":
+        direct = official.complete_days(direct, expected, today)
     data = {g: dict(direct.get(g, {})) for g in groups}
     priorities = {(g, day): -1 for g, days in data.items() for day in days}
     dates = {today, today + timedelta(days=1)}
@@ -445,6 +449,7 @@ def get_cached_schedule(region, group_id):
     today = datetime.now(KYIV_TZ).date()
     tomorrow = today + timedelta(days=1)
     return {
+        "inactive": schedules_cache.inactive(region, group_id, today),
         "today": schedules_cache.get(region, group_id, today),
         "today_date": today.isoformat(),
         "tomorrow": schedules_cache.get(region, group_id, tomorrow),
@@ -793,11 +798,13 @@ def check_my_sources(call):
         for day in (today, today + timedelta(days=1)):
             slots = schedules_cache.get(region, group, day)
             confirmed = schedules_cache.get(region, group, day, confirmed=True)
+            if schedules_cache.inactive(region, group, day):
+                slots = confirmed = NO_GPV
             snapshot[day] = slots, confirmed is not None and confirmed == slots
             if len(chain) == 1:
                 priorities[day] = next(iter(chain))
         if len(chain) > 1:
-            with sqlite3.connect(DB_FILE) as conn:
+            with database.connect(DB_FILE) as conn:
                 for day, (slots, _) in snapshot.items():
                     if slots is None:
                         continue
@@ -931,6 +938,8 @@ def send_schedule(message):
                                     reply_markup=groups_kb(region))
         rname = REGIONS_CONFIG.get(region, {}).get('name', region)
 
+        if cached and cached.get("inactive"):
+            return bot.send_message(user_id, NO_GPV)
         if cached and cached.get("today") == {}:
             markup = None
             if cached.get("tomorrow"):
@@ -980,6 +989,8 @@ def send_status(message):
             return bot.send_message(user_id, "Для збереженої групи немає даних. Оберіть свою групу:",
                                     reply_markup=groups_kb(region))
         
+        if cached and cached.get("inactive"):
+            return bot.send_message(user_id, NO_GPV)
         if cached and cached.get("today") == {}:
             return bot.send_message(user_id, "🚨 Діють екстрені відключення. Плановий графік не діє.")
         if cached and cached.get('today'): 
@@ -1022,6 +1033,8 @@ def send_chart(message):
             if any(schedules.values()):
                 break
         else:
+            if all(schedules_cache.inactive(region, g, today) for g in groups):
+                return bot.send_message(user_id, NO_GPV)
             if schedules_cache.get(region, udata[1], today) == {}:
                 return bot.send_message(user_id, "🚨 Діють екстрені відключення. Плановий графік не діє.")
             return bot.send_message(user_id, "Немає даних для графіка.")
@@ -1159,29 +1172,20 @@ def admin_send_broadcast(message):
         bot.reply_to(message, f"⏳ Розсилка на {len(users)} користувачів...")
         success = blocked = failed = 0
         
-        with sqlite3.connect(DB_FILE) as conn:
-            cursor = conn.cursor()
-            
-            for user in users:
-                user_id = user[0]
-                try:
-                    bot.send_message(user_id, msg_text, parse_mode="HTML")
-                    success += 1
-                    time.sleep(1.05)
-                except Exception as e:
-                    if getattr(e, "error_code", None) != 403:
-                        failed += 1
-                        logger.warning("Помилка розсилки: %s", type(e).__name__)
-                        continue
-                    blocked += 1
-                    cursor.execute(
-                        "UPDATE users SET is_active = 0 WHERE user_id = ?",
-                        (user_id,)
-                    )
-                    conn.commit()
-            
-            conn.commit()
-        
+        for user_id, _, _ in users:
+            try:
+                bot.send_message(user_id, msg_text, parse_mode="HTML")
+                success += 1
+                time.sleep(1.05)
+            except Exception as e:
+                if getattr(e, "error_code", None) != 403:
+                    failed += 1
+                    logger.warning("Помилка розсилки: %s", type(e).__name__)
+                    continue
+                blocked += 1
+                with database.write(DB_FILE) as conn:
+                    conn.execute("UPDATE users SET is_active=0 WHERE user_id=?", (user_id,))
+
         bot.send_message(
             message.chat.id,
             f"🏁 Розсилку завершено!\n✅ Отримали: {success}\n💀 Заблокували: {blocked}\n⚠️ Помилки: {failed}"
@@ -1194,7 +1198,7 @@ def admin_stats(message):
     if message.from_user.id != ADMIN_ID:
         return
     try:
-        with sqlite3.connect(DB_FILE) as conn:
+        with database.connect(DB_FILE) as conn:
             cursor = conn.cursor()
             total = cursor.execute("SELECT COUNT(*) FROM users").fetchone()[0]
             stats_lines = [f"📊 <b>Статистика</b>\n\nВсього користувачів: {total}\n"]
@@ -1220,7 +1224,7 @@ def admin_analytics(message):
     if message.from_user.id != ADMIN_ID:
         return
     try:
-        with sqlite3.connect(DB_FILE) as conn:
+        with database.connect(DB_FILE) as conn:
             cursor = conn.cursor()
 
             total = cursor.execute("SELECT COUNT(*) FROM users").fetchone()[0]
@@ -1331,7 +1335,7 @@ def export_no_username(message):
     if message.from_user.id != ADMIN_ID:
         return
     try:
-        with sqlite3.connect(DB_FILE) as conn:
+        with database.connect(DB_FILE) as conn:
             cursor = conn.cursor()
             
             users = cursor.execute('''
@@ -1375,7 +1379,7 @@ def export_blocked(message):
     if message.from_user.id != ADMIN_ID:
         return
     try:
-        with sqlite3.connect(DB_FILE) as conn:
+        with database.connect(DB_FILE) as conn:
             cursor = conn.cursor()
             
             users = cursor.execute('''
@@ -1430,7 +1434,6 @@ def notify_schedule(conn, region, group, users, day, today, slots, baseline=None
         new_users = [uid for uid in users if uid not in versions]
         if new_users:
             conn.executemany(save, [(*key, uid, initial) for uid in new_users])
-            conn.commit()
             versions.update(dict.fromkeys(new_users, initial))
 
     conn.execute("DELETE FROM outbox WHERE region=? AND group_id=? AND day=? AND event_time=0 AND version!=?",
@@ -1449,19 +1452,18 @@ def notify_schedule(conn, region, group, users, day, today, slots, baseline=None
         else:
             title = f"📅 <b>З’явився графік на завтра ({day})</b>"
         delivery.enqueue(conn, uid, region, group, day.isoformat(), 0, version, f"{title}\n{body}", today)
-    conn.commit()
 
 
 def refresh_subscriptions(region, groups, today):
     previous = {g: schedules_cache.get(region, g, today) for g in groups}
     schedules_cache.refresh(region, groups, today, load_schedules, force=True)
-    with sqlite3.connect(DB_FILE) as conn:
-        for day in (today, today + timedelta(days=1)):
-            for group, users in groups.items():
-                if datetime.now(KYIV_TZ).date() != today:
-                    return
-                slots = schedules_cache.get(region, group, day, confirmed=True)
-                if slots:
+    for day in (today, today + timedelta(days=1)):
+        for group, users in groups.items():
+            if datetime.now(KYIV_TZ).date() != today:
+                return
+            slots = schedules_cache.get(region, group, day, confirmed=True)
+            if slots:
+                with database.write(DB_FILE) as conn:
                     notify_schedule(conn, region, group, users, day, today, slots, previous[group])
 
 
@@ -1471,7 +1473,7 @@ def update_all_schedules():
     for uid, region, group in db_get_all_users_with_groups():
         if region in REGIONS_CONFIG and group in supported_groups(region):
             subscriptions[region][group].append(uid)
-    with sqlite3.connect(DB_FILE) as conn:
+    with database.write(DB_FILE) as conn:
         conn.execute("DELETE FROM schedule_versions WHERE day < ?", (today.isoformat(),))
     with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
         tasks = [pool.submit(refresh_subscriptions, r, groups, today)
@@ -1490,22 +1492,21 @@ def check_upcoming_changes():
         return
     today = now.date()
     messages = {}
-    with sqlite3.connect(DB_FILE) as conn:
+    with database.write(DB_FILE) as conn:
         conn.execute("DELETE FROM sent_alerts WHERE event_time <= ?", (int(now.timestamp()),))
-        conn.commit()
         sent = set(conn.execute("SELECT user_id, region, group_id, event_time FROM sent_alerts"))
-        for uid, region, group in db_get_all_users_with_groups():
-            key = region, group
-            if key not in messages:
-                messages[key] = current_reminder(region, group, now)
-            alert = messages[key]
-            if not alert:
-                continue
-            event_time, text = alert
-            identity = uid, region, group, event_time
-            if identity in sent:
-                continue
-            delivery.enqueue(conn, uid, region, group, today.isoformat(), event_time, "", text, today)
+    pending = []
+    for uid, region, group in db_get_all_users_with_groups():
+        key = region, group
+        if key not in messages:
+            messages[key] = current_reminder(region, group, now)
+        alert = messages[key]
+        if alert and (uid, region, group, alert[0]) not in sent:
+            pending.append((uid, region, group, alert[0], alert[1]))
+    if pending:
+        with database.write(DB_FILE) as conn:
+            for uid, region, group, event_time, text in pending:
+                delivery.enqueue(conn, uid, region, group, today.isoformat(), event_time, "", text, today)
 
 
 def current_reminder(region, group, now):

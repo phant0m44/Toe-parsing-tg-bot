@@ -3,7 +3,7 @@ from html import escape
 
 import alerts_source
 import official
-from schedules import REFRESH_SECONDS, SLOTS
+from schedules import NO_GPV, REFRESH_SECONDS, SLOTS
 
 DIRECT = {
     "lviv": ("Львівобленерго", "https://poweron.loe.lviv.ua/"),
@@ -82,6 +82,8 @@ def group_report(region_name, group, chain, snapshot, priorities, today):
             status = "⚪ Графіка поки немає" if offset else "⚪ Немає актуальних даних"
         elif not confirmed:
             status = "🕓 Збережені дані без свіжого підтвердження"
+        elif slots == NO_GPV:
+            status = NO_GPV
         elif slots == {}:
             status = "🚨 Екстрені відключення, графік не діє"
         else:
