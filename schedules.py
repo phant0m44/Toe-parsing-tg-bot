@@ -182,6 +182,8 @@ def current_status(days, now):
         return "❓ На цей час немає даних у графіку."
     start, end = _interval(days, slot, True)
     label = {"0": "🟢 Є світло", "1": "🔴 Немає світла", "10": "🟡 Можливе вимкнення"}[code]
+    if code == "10" and _code(days, _shift(start, -1)) == "1" and _code(days, end) == "0":
+        label = "🟡 Можливе увімкнення"
     until = end.strftime("%H:%M") if end.date() == now.date() else end.strftime("%d.%m о %H:%M")
     if code == "1":
         return (f"Зараз ({now:%H:%M}) за графіком: <b>{label}</b>\n"
@@ -200,10 +202,12 @@ def upcoming_alert(days, now):
         return None
     _, end = _interval(days, event, False)
     duration = _duration(event, end)
-    if after == "1":
+    if after in ("1", "10"):
         until = end.strftime("%H:%M") if end.date() == event.date() else end.strftime("%d.%m о %H:%M")
         duration += f" ({event:%H:%M}-{until})"
-    text = {"0": "🟢 буде світло", "1": "🔴 вимкнення світла", "10": "🟡 можливе вимкнення"}[after]
+    if after == "10" and _code(days, end) == "0":
+        duration += ", далі 🟢 світло"
+    text = {"0": "🟢 буде світло", "1": "🔴 вимкнення світла", "10": "🟡 можливе увімкнення світла"}[after]
     remaining = 30 - now.minute % 30
     return (int(event.timestamp()),
             f"Через {remaining} хв ({event:%H:%M}) {text}!\n⏱ За графіком: {duration}")

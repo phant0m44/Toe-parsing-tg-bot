@@ -274,6 +274,13 @@ def display_group(group):
     return f"{base} ({suffix})" if sep else group
 
 
+def south_twin(region, group_id):
+    if region != "ternopil":
+        return None
+    candidate = f"{group_id}#Пд"
+    return candidate if candidate in toe_refresh.SOUTH_GROUPS else None
+
+
 TERNOPIL_SOUTH_HINT = (
     "\n\nДля півдня області (Чортків, Борщів, Заліщики, Гусятин, Хоростків, Копичинці, Теребовля тощо) "
     "обирайте групу з позначкою (Пд)."
@@ -937,9 +944,11 @@ def callback_show_tomorrow(call):
         udata = db_get_user(user_id)
         if not udata or not udata[1]:
             return bot.answer_callback_query(call.id, "Спочатку оберіть групу")
-        region, group_id = udata[0], udata[1]
+        region = udata[0]
+        requested = call.data.removeprefix("show_tomorrow_")
+        group_id = requested if requested in supported_groups(region) else udata[1]
         bot.answer_callback_query(call.id)
-        if not request_schedule(region, [group_id], user_id, lambda: show_tomorrow(user_id, region, group_id), "tomorrow"):
+        if not request_schedule(region, [group_id], user_id, lambda: show_tomorrow(user_id, region, group_id), f"tomorrow_{group_id}"):
             show_tomorrow(user_id, region, group_id)
     except Exception:
         logger.exception("Помилка запиту графіка на завтра")
@@ -956,15 +965,73 @@ def show_tomorrow(user_id, region, group_id):
             return bot.send_message(user_id, "Екстрені відключення. Графік на завтра недоступний.")
         if cached and cached.get('tomorrow'):
             text = format_schedule_list(cached['tomorrow'], region)
+            rname = REGIONS_CONFIG.get(region, {}).get('name', region)
             bot.send_message(
                 user_id,
-                f"📅 <b>Графік на завтра ({cached['tomorrow_date']}):</b>\n\n{text}",
+                f"📅 <b>Графік на завтра ({cached['tomorrow_date']}):</b>\n<i>{rname}, Група {display_group(group_id)}</i>\n\n{text}",
                 parse_mode="HTML"
             )
         else: 
             bot.send_message(user_id, "Графіка на завтра ще немає")
     except Exception:
         logger.exception("Помилка показу графіка на завтра")
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('show_group_'))
+def callback_show_group(call):
+    try:
+        user_id = call.message.chat.id
+        udata = db_get_user(user_id)
+        region = udata[0] if udata and udata[0] in REGIONS_CONFIG else "ternopil"
+        group_id = call.data.removeprefix("show_group_")
+        if group_id not in supported_groups(region):
+            return bot.answer_callback_query(call.id, "Оберіть актуальну групу в налаштуваннях")
+        bot.answer_callback_query(call.id)
+        if not request_schedule(region, [group_id], user_id, lambda: show_group_schedule(user_id, region, group_id), f"show_group_{group_id}"):
+            show_group_schedule(user_id, region, group_id)
+    except Exception:
+        logger.exception("Помилка запиту графіка групи")
+
+
+def show_group_schedule(user_id, region, group_id):
+    try:
+        cached = get_cached_schedule(region, group_id, refresh=False)
+        rname = REGIONS_CONFIG.get(region, {}).get('name', region)
+
+        if cached and cached.get("inactive"):
+            return bot.send_message(user_id, NO_GPV)
+        if cached and cached.get("today") == {}:
+            markup = None
+            if cached.get("tomorrow"):
+                markup = types.InlineKeyboardMarkup()
+                markup.add(types.InlineKeyboardButton(f"➡️ Графік на завтра ({cached['tomorrow_date']})", callback_data=f"show_tomorrow_{group_id}"))
+            return bot.send_message(user_id, "🚨 Діють екстрені відключення. Плановий графік не діє.",
+                                    reply_markup=markup)
+        if cached and cached.get('today'):
+            markup = types.InlineKeyboardMarkup()
+            if cached.get('tomorrow'):
+                markup.add(types.InlineKeyboardButton(f"➡️ Графік на завтра ({cached['tomorrow_date']})", callback_data=f"show_tomorrow_{group_id}"))
+            text = format_schedule_list(cached['today'], region)
+            bot.send_message(
+                user_id,
+                f"📅 <b>Графік на сьогодні ({cached['today_date']}):</b>\n<i>{rname}, Група {display_group(group_id)}</i>\n\n{text}",
+                parse_mode="HTML",
+                reply_markup=markup if cached.get('tomorrow') else None
+            )
+        elif cached and cached.get('tomorrow'):
+            markup = types.InlineKeyboardMarkup()
+            markup.add(types.InlineKeyboardButton(f"➡️ Графік на завтра ({cached['tomorrow_date']})", callback_data=f"show_tomorrow_{group_id}"))
+            bot.send_message(
+                user_id,
+                f"<i>{rname}, Група {display_group(group_id)}</i>\n\n⏳ Графіка на сьогодні поки немає. На завтра вже є.",
+                parse_mode="HTML",
+                reply_markup=markup
+            )
+        else:
+            bot.send_message(user_id, missing_schedule(region, group_id, datetime.now(KYIV_TZ).date()))
+    except Exception:
+        logger.exception("Помилка показу графіка групи")
+
 
 @bot.message_handler(func=lambda message: message.text == "📅 Отримати графік")
 def send_schedule(message, ready=False):
@@ -978,7 +1045,9 @@ def send_schedule(message, ready=False):
             return bot.send_message(user_id, "Спочатку натисніть /start")
             
         region, group_id = udata[0], udata[1]
-        if not ready and request_schedule(region, [group_id], user_id, lambda: send_schedule(message, ready=True), "send_schedule"):
+        south = south_twin(region, group_id)
+        needed = [group_id, south] if south else [group_id]
+        if not ready and request_schedule(region, needed, user_id, lambda: send_schedule(message, ready=True), "send_schedule"):
             return bot.send_chat_action(user_id, "typing")
         cached = get_cached_schedule(region, group_id, refresh=False)
         if group_id not in get_groups_for_region(region) and not (cached and (cached["today"] or cached["tomorrow"])):
@@ -999,17 +1068,29 @@ def send_schedule(message, ready=False):
             markup = types.InlineKeyboardMarkup()
             if cached.get('tomorrow'): 
                 markup.add(types.InlineKeyboardButton(f"➡️ Графік на завтра ({cached['tomorrow_date']})", callback_data=f"show_tomorrow_{group_id}"))
+            if south:
+                today_date = datetime.fromisoformat(cached["today_date"]).date()
+                south_today = schedules_cache.get(region, south, today_date)
+                if south_today and south_today != cached["today"]:
+                    markup.add(types.InlineKeyboardButton(f"Показати для {display_group(south)}?", callback_data=f"show_group_{south}"))
                 
             text = format_schedule_list(cached['today'], region)
             bot.send_message(
                 user_id, 
                 f"📅 <b>Графік на сьогодні ({cached['today_date']}):</b>\n<i>{rname}, Група {display_group(group_id)}</i>\n\n{text}",
                 parse_mode="HTML", 
-                reply_markup=markup if cached.get('tomorrow') else None
+                reply_markup=markup if markup.keyboard else None
             )
         elif cached and cached.get('tomorrow'):
             markup = types.InlineKeyboardMarkup()
             markup.add(types.InlineKeyboardButton(f"➡️ Графік на завтра ({cached['tomorrow_date']})", callback_data=f"show_tomorrow_{group_id}"))
+            if south:
+                today_date = datetime.fromisoformat(cached["today_date"]).date()
+                tomorrow_date = datetime.fromisoformat(cached["tomorrow_date"]).date()
+                south_today = schedules_cache.get(region, south, today_date)
+                south_tomorrow = schedules_cache.get(region, south, tomorrow_date)
+                if south_today or (south_tomorrow and south_tomorrow != cached["tomorrow"]):
+                    markup.add(types.InlineKeyboardButton(f"Показати для {display_group(south)}?", callback_data=f"show_group_{south}"))
             bot.send_message(
                 user_id, 
                 f"<i>{rname}, Група {display_group(group_id)}</i>\n\n⏳ Графіка на сьогодні поки немає. На завтра вже є.",
@@ -1092,15 +1173,64 @@ def send_chart(message, ready=False):
         label = "сьогодні" if day == today else "завтра"
         buf = generate_general_schedule_chart(region, day, schedules)
         rname = REGIONS_CONFIG.get(region, {}).get('name', region)
-        bot.send_photo(
-            user_id, 
-            buf, 
-            caption=f"📊 <b>Загальний графік на {label}</b>\n{rname} | {day}",
-            parse_mode="HTML"
-        )
+        photo_kwargs = {
+            "caption": f"📊 <b>Загальний графік на {label}</b>\n{rname} | {day}",
+            "parse_mode": "HTML",
+        }
+        if day == today:
+            tomorrow = today + timedelta(days=1)
+            if any(schedules_cache.get(region, g, tomorrow) for g in groups):
+                markup = types.InlineKeyboardMarkup()
+                markup.add(types.InlineKeyboardButton(
+                    f"➡️ Загальний графік на завтра ({tomorrow.isoformat()})",
+                    callback_data="show_chart_tomorrow",
+                ))
+                photo_kwargs["reply_markup"] = markup
+        bot.send_photo(user_id, buf, **photo_kwargs)
     except Exception as e:
         logger.error(f"Chart error: {e}")
         bot.send_message(message.chat.id, "❌ Не вдалося створити графік.")
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "show_chart_tomorrow")
+def callback_show_chart_tomorrow(call):
+    try:
+        user_id = call.message.chat.id
+        udata = db_get_user(user_id)
+        if not udata or not udata[0]:
+            return bot.answer_callback_query(call.id, "Спочатку натисніть /start")
+        region = udata[0]
+        groups = get_groups_for_region(region)
+        if not groups:
+            return bot.answer_callback_query(call.id, "Немає груп для цієї області.")
+        bot.answer_callback_query(call.id)
+        if not request_schedule(region, groups, user_id, lambda: show_chart_tomorrow(user_id, region), "chart_tomorrow"):
+            show_chart_tomorrow(user_id, region)
+    except Exception:
+        logger.exception("Помилка запиту загального графіка на завтра")
+
+
+def show_chart_tomorrow(user_id, region):
+    try:
+        groups = get_groups_for_region(region)
+        tomorrow = datetime.now(KYIV_TZ).date() + timedelta(days=1)
+        schedules = {g: schedules_cache.get(region, g, tomorrow) for g in groups}
+        if not any(schedules.values()):
+            if all(schedules_cache.inactive(region, g, tomorrow) for g in groups):
+                return bot.send_message(user_id, NO_GPV)
+            if any(v == {} for v in schedules.values()):
+                return bot.send_message(user_id, "Екстрені відключення. Загальний графік на завтра недоступний.")
+            return bot.send_message(user_id, "Графіка на завтра ще немає")
+        buf = generate_general_schedule_chart(region, tomorrow, schedules)
+        rname = REGIONS_CONFIG.get(region, {}).get('name', region)
+        bot.send_photo(
+            user_id,
+            buf,
+            caption=f"📊 <b>Загальний графік на завтра</b>\n{rname} | {tomorrow}",
+            parse_mode="HTML",
+        )
+    except Exception:
+        logger.exception("Помилка створення загального графіка на завтра")
 
 @bot.message_handler(func=lambda message: message.text == "⚙️ Налаштування")
 def settings(message):
