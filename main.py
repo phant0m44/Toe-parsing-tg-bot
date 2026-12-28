@@ -261,7 +261,22 @@ def get_groups_for_region(region):
     groups = [f"{i}.{j}" for i in range(1, 7) for j in (1, 2)]
     if region == "kherson":
         groups.insert(6, "3.3")
+    if region == "ternopil":
+        groups.extend(toe_refresh.SOUTH_GROUPS)
     return groups
+
+
+def display_group(group):
+    if not group:
+        return group
+    base, sep, suffix = group.partition("#")
+    return f"{base} ({suffix})" if sep else group
+
+
+TERNOPIL_SOUTH_HINT = (
+    "\n\nДля півдня області (Чортків, Борщів, Заліщики, Гусятин, Хоростків, Копичинці, Теребовля тощо) "
+    "обирайте групу з позначкою (Пд)."
+)
 
 
 def supported_groups(region):
@@ -582,7 +597,7 @@ def generate_general_schedule_chart(region, day, schedules):
     bar_pad = (row_h - bar_h) // 2
     
     col_w = 30          
-    left_margin = 80
+    left_margin = 105 if any("#" in g for g in groups) else 80
     right_margin = 35   
     top_margin = 95
     bottom_margin = 35
@@ -648,7 +663,7 @@ def generate_general_schedule_chart(region, day, schedules):
         bg_color = C_BG_1 if i % 2 == 0 else C_BG_2
         
         draw.rectangle([0, y0, left_margin, y0 + row_h], fill=bg_color)
-        draw.text((15, y0 + (row_h - 20)//2), grp, font=font_main, fill=C_TEXT)
+        draw.text((15, y0 + (row_h - 20)//2), grp.replace("#", " "), font=font_main, fill=C_TEXT)
         draw.line([(left_margin, y0), (width, y0)], fill=C_GRID, width=1)
 
     draw.line([(left_margin, top_margin + len(groups) * row_h), (width, top_margin + len(groups) * row_h)], fill=C_GRID, width=1)
@@ -767,7 +782,7 @@ def groups_kb(region="ternopil"):
     for index in range(0, len(groups), columns):
         row = []
         for group in groups[index:index + columns]:
-            label = group if region == "kyiv-city" else f"Група {group}"
+            label = group if region == "kyiv-city" else f"Група {display_group(group)}"
             row.append(types.InlineKeyboardButton(label, callback_data=f"set_group_{group}"))
         markup.row(*row)
     return markup
@@ -791,7 +806,7 @@ def send_sources(message):
         region, group = selection
         chain = sources.providers(region, REGIONAL_FILES)
         order = " → ".join(sources.link(source) for source in chain.values())
-        text = f"<b>{REGIONS_CONFIG[region]['name']} · група {group}</b>\nПорядок перевірки\n{order}\n\n{text}"
+        text = f"<b>{REGIONS_CONFIG[region]['name']} · група {display_group(group)}</b>\nПорядок перевірки\n{order}\n\n{text}"
         markup = types.InlineKeyboardMarkup()
         markup.add(types.InlineKeyboardButton("🔎 Перевірити мою групу", callback_data="check_sources"))
     else:
@@ -836,7 +851,7 @@ def report_sources(chat_id, region, group):
                     """, (region, group, day.isoformat(), schedule_version(slots))).fetchone()
                     if row:
                         priorities[day] = row[0]
-        text = sources.group_report(REGIONS_CONFIG[region]["name"], group, chain, snapshot, priorities, today)
+        text = sources.group_report(REGIONS_CONFIG[region]["name"], display_group(group), chain, snapshot, priorities, today)
         text += "\n\nПеревірка охоплює повноту графіка. Фактична наявність світла може відрізнятися."
     except Exception:
         logger.exception("Помилка перевірки джерел")
@@ -856,7 +871,7 @@ def send_welcome(message):
             rname = REGIONS_CONFIG.get(region, {}).get('name', region)
             bot.send_message(
                 user_id, 
-                f"Вітаю! 👋\nВаша область: <b>{rname}</b>\nВаша група: <b>{group_id}</b>\n\nЩоб змінити дані, натисніть <b>⚙️ Налаштування</b>.\n/sources - джерела й перевірка графіка.",
+                f"Вітаю! 👋\nВаша область: <b>{rname}</b>\nВаша група: <b>{display_group(group_id)}</b>\n\nЩоб змінити дані, натисніть <b>⚙️ Налаштування</b>.\n/sources - джерела й перевірка графіка.",
                 reply_markup=main_menu_kb(), 
                 parse_mode="HTML"
             )
@@ -880,9 +895,10 @@ def callback_set_region(call):
         rname = REGIONS_CONFIG.get(region, {}).get('name', region)
         
         bot.answer_callback_query(call.id, f"Обрано: {rname}")
+        hint = TERNOPIL_SOUTH_HINT if region == "ternopil" else ""
         bot.send_message(
             call.message.chat.id, 
-            f"✅ Область: <b>{rname}</b>\n\nОберіть <b>групу</b>",
+            f"✅ Область: <b>{rname}</b>\n\nОберіть <b>групу</b>{hint}",
             reply_markup=groups_kb(region), 
             parse_mode="HTML"
         )
@@ -904,7 +920,7 @@ def callback_set_group(call):
         bot.answer_callback_query(call.id, "Групу збережено!")
         bot.send_message(
             user_id, 
-            f"✅ Область: <b>{rname}</b>\nГрупа: <b>{group_id}</b>", 
+            f"✅ Область: <b>{rname}</b>\nГрупа: <b>{display_group(group_id)}</b>", 
             reply_markup=main_menu_kb(), 
             parse_mode="HTML"
         )
@@ -986,7 +1002,7 @@ def send_schedule(message, ready=False):
             text = format_schedule_list(cached['today'], region)
             bot.send_message(
                 user_id, 
-                f"📅 <b>Графік на сьогодні ({cached['today_date']}):</b>\n<i>{rname}, Група {group_id}</i>\n\n{text}",
+                f"📅 <b>Графік на сьогодні ({cached['today_date']}):</b>\n<i>{rname}, Група {display_group(group_id)}</i>\n\n{text}",
                 parse_mode="HTML", 
                 reply_markup=markup if cached.get('tomorrow') else None
             )
@@ -995,7 +1011,7 @@ def send_schedule(message, ready=False):
             markup.add(types.InlineKeyboardButton(f"➡️ Графік на завтра ({cached['tomorrow_date']})", callback_data=f"show_tomorrow_{group_id}"))
             bot.send_message(
                 user_id, 
-                f"<i>{rname}, Група {group_id}</i>\n\n⏳ Графіка на сьогодні поки немає. На завтра вже є.",
+                f"<i>{rname}, Група {display_group(group_id)}</i>\n\n⏳ Графіка на сьогодні поки немає. На завтра вже є.",
                 parse_mode="HTML", 
                 reply_markup=markup
             )
@@ -1034,7 +1050,7 @@ def send_status(message, ready=False):
             rname = REGIONS_CONFIG.get(region, {}).get('name', region)
             bot.send_message(
                 user_id, 
-                f"<i>{rname}, Група {group_id}</i>\n\n{text}", 
+                f"<i>{rname}, Група {display_group(group_id)}</i>\n\n{text}", 
                 parse_mode="HTML"
             )
         else: 
@@ -1096,7 +1112,7 @@ def settings(message):
         region, group_id, notifications = udata
         rname = REGIONS_CONFIG.get(region, {}).get('name', region)
         notif_status = "Увімкнено ✅" if notifications else "Вимкнено 🔕"
-        group_str = group_id if group_id else "не обрано"
+        group_str = display_group(group_id) if group_id else "не обрано"
         
         markup = types.InlineKeyboardMarkup()
         markup.add(types.InlineKeyboardButton(f"Сповіщення: {notif_status}", callback_data="toggle_notif"))
@@ -1121,7 +1137,8 @@ def change_region_btn(call):
 def change_group_btn(call): 
     user_data = db_get_user(call.message.chat.id)
     region = user_data[0] if user_data else "ternopil"
-    bot.send_message(call.message.chat.id, "Виберіть нову групу:", reply_markup=groups_kb(region))
+    hint = TERNOPIL_SOUTH_HINT if region == "ternopil" else ""
+    bot.send_message(call.message.chat.id, f"Виберіть нову групу:{hint}", reply_markup=groups_kb(region))
     bot.answer_callback_query(call.id)
 
 @bot.callback_query_handler(func=lambda call: call.data == "toggle_notif")
@@ -1184,12 +1201,57 @@ def send_help(message):
 /export_blocked - до 50 користувачів, які заблокували бота
 /msg_id [ID] [текст] - написати одному користувачу
 /msg_all [текст] - написати активним підписникам з увімкненими сповіщеннями
+/msg_region [область] [текст] - написати активним підписникам обраної області
 /sources - джерела й перевірка графіка
 /help - показати команди
 
 Приклад: <code>/msg_id 123456789 Привіт!</code>"""
 
     bot.reply_to(message, help_text, parse_mode="HTML")
+
+def run_broadcast(message, users, msg_text):
+    total = len(users)
+    if not total:
+        logger.info("Розсилка: немає отримувачів")
+        return bot.reply_to(message, "Немає отримувачів для розсилки.")
+
+    status = bot.reply_to(message, f"⏳ Розсилка 0/{total} (0%)")
+    logger.info("Розсилка 0/%d (0%%)", total)
+    last_update = time.monotonic()
+    success = blocked = failed = 0
+
+    for done, (user_id, _, _) in enumerate(users, 1):
+        try:
+            bot.send_message(user_id, msg_text, parse_mode="HTML")
+            success += 1
+            time.sleep(1.05)
+        except Exception as e:
+            if getattr(e, "error_code", None) == 403:
+                blocked += 1
+                with database.write(DB_FILE) as conn:
+                    conn.execute("UPDATE users SET is_active=0 WHERE user_id=?", (user_id,))
+            else:
+                failed += 1
+                logger.warning("Помилка розсилки: %s", type(e).__name__)
+
+        if done < total and time.monotonic() - last_update < 5:
+            continue
+        percent = 100 if done == total else min(99, round(done * 100 / total))
+        progress = f"{done}/{total} ({percent}%)"
+        logger.info("Розсилка %s | отримали %d, заблокували %d, помилки %d",
+                    progress, success, blocked, failed)
+        text = f"⏳ Розсилка {progress}"
+        if done == total:
+            text = (f"🏁 Розсилку завершено! {progress}\n"
+                    f"✅ Отримали: {success}\n💀 Заблокували: {blocked}\n⚠️ Помилки: {failed}")
+        try:
+            bot.edit_message_text(text, chat_id=message.chat.id, message_id=status.message_id)
+        except Exception as exc:
+            logger.warning("Не вдалося оновити прогрес розсилки: %s", type(exc).__name__)
+            if done == total:
+                bot.send_message(message.chat.id, text)
+        last_update = time.monotonic()
+
 
 @bot.message_handler(commands=['msg_all'])
 def admin_send_broadcast(message):
@@ -1200,49 +1262,27 @@ def admin_send_broadcast(message):
         if len(parts) < 2:
             bot.reply_to(message, "⚠️ Формат: `/msg_all Текст`", parse_mode="Markdown")
             return
-        msg_text = parts[1]
-        users = db_get_all_users_with_groups()
-        total = len(users)
-        if not total:
-            logger.info("Розсилка: немає отримувачів")
-            return bot.reply_to(message, "Немає отримувачів для розсилки.")
+        run_broadcast(message, db_get_all_users_with_groups(), parts[1])
+    except Exception as e:
+        logger.error("Розсилку перервано: %s", type(e).__name__)
+        bot.reply_to(message, f"❌ Помилка: {e}")
 
-        status = bot.reply_to(message, f"⏳ Розсилка 0/{total} (0%)")
-        logger.info("Розсилка 0/%d (0%%)", total)
-        last_update = time.monotonic()
-        success = blocked = failed = 0
 
-        for done, (user_id, _, _) in enumerate(users, 1):
-            try:
-                bot.send_message(user_id, msg_text, parse_mode="HTML")
-                success += 1
-                time.sleep(1.05)
-            except Exception as e:
-                if getattr(e, "error_code", None) == 403:
-                    blocked += 1
-                    with database.write(DB_FILE) as conn:
-                        conn.execute("UPDATE users SET is_active=0 WHERE user_id=?", (user_id,))
-                else:
-                    failed += 1
-                    logger.warning("Помилка розсилки: %s", type(e).__name__)
-
-            if done < total and time.monotonic() - last_update < 5:
-                continue
-            percent = 100 if done == total else min(99, round(done * 100 / total))
-            progress = f"{done}/{total} ({percent}%)"
-            logger.info("Розсилка %s | отримали %d, заблокували %d, помилки %d",
-                        progress, success, blocked, failed)
-            text = f"⏳ Розсилка {progress}"
-            if done == total:
-                text = (f"🏁 Розсилку завершено! {progress}\n"
-                        f"✅ Отримали: {success}\n💀 Заблокували: {blocked}\n⚠️ Помилки: {failed}")
-            try:
-                bot.edit_message_text(text, chat_id=message.chat.id, message_id=status.message_id)
-            except Exception as exc:
-                logger.warning("Не вдалося оновити прогрес розсилки: %s", type(exc).__name__)
-                if done == total:
-                    bot.send_message(message.chat.id, text)
-            last_update = time.monotonic()
+@bot.message_handler(commands=['msg_region'])
+def admin_send_region_broadcast(message):
+    if message.from_user.id != ADMIN_ID:
+        return
+    try:
+        parts = message.text.split(maxsplit=2)
+        if len(parts) < 3:
+            bot.reply_to(message, "⚠️ Формат: `/msg_region ОБЛАСТЬ Текст`\nПриклад: `/msg_region ternopil Текст`", parse_mode="Markdown")
+            return
+        region, msg_text = parts[1], parts[2]
+        if region not in REGIONS_CONFIG:
+            bot.reply_to(message, f"⚠️ Невідома область `{region}`.", parse_mode="Markdown")
+            return
+        users = [u for u in db_get_all_users_with_groups() if u[1] == region]
+        run_broadcast(message, users, msg_text)
     except Exception as e:
         logger.error("Розсилку перервано: %s", type(e).__name__)
         bot.reply_to(message, f"❌ Помилка: {e}")
@@ -1355,13 +1395,13 @@ def admin_analytics(message):
             
             msg += "\n\n🔢 <b>Топ-5 груп:</b>"
             for group, cnt in top_groups:
-                msg += f"\n• Група {group}: {cnt}"
+                msg += f"\n• Група {display_group(group)}: {cnt}"
             
             msg += "\n\n👤 <b>Останні 10 користувачів:</b>"
             for uid, uname, reg, grp, last_act in recent_users:
                 username_str = f"@{uname}" if uname else "без username"
                 region_name = REGIONS_CONFIG.get(reg, {}).get('name', reg) if reg else "?"
-                group_str = grp if grp else "?"
+                group_str = display_group(grp) if grp else "?"
 
                 try:
                     last_time = datetime.fromisoformat(last_act) if last_act else None
@@ -1409,7 +1449,7 @@ def export_no_username(message):
             for uid, reg, grp, last_act, is_active in users[:50]:
                 status = "✅" if is_active else "🚫"
                 region_name = REGIONS_CONFIG.get(reg, {}).get('name', reg) if reg else "?"
-                group_str = grp if grp else "?"
+                group_str = display_group(grp) if grp else "?"
                 
                 try:
                     last_time = datetime.fromisoformat(last_act) if last_act else None
@@ -1453,7 +1493,7 @@ def export_blocked(message):
             for uid, uname, reg, grp, last_act in users[:50]:
                 username_str = f"@{uname}" if uname else "немає"
                 region_name = REGIONS_CONFIG.get(reg, {}).get('name', reg) if reg else "?"
-                group_str = grp if grp else "?"
+                group_str = display_group(grp) if grp else "?"
                 
                 try:
                     last_time = datetime.fromisoformat(last_act) if last_act else None
@@ -1501,7 +1541,7 @@ def notify_schedule(conn, region, group, users, day, today, slots, baseline=None
         if datetime.now(KYIV_TZ).date() != today:
             return
         if body is None:
-            body = f"<i>{REGIONS_CONFIG[region]['name']}, група {group}</i>\n\n{format_schedule_list(slots, region)}"
+            body = f"<i>{REGIONS_CONFIG[region]['name']}, група {display_group(group)}</i>\n\n{format_schedule_list(slots, region)}"
         if uid in versions:
             title = f"⚠️ <b>Оновлено графік на {label} ({day})</b>"
         else:
