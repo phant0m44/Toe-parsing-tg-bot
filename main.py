@@ -11,6 +11,7 @@ import time
 from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import requests
 import telebot
@@ -1167,7 +1168,74 @@ def toggle_notifications(call):
     except Exception:
         logger.exception("Помилка оновлення кнопок сповіщень")
 
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("act_"))
+def handle_broadcast_action(call):
+    actions = {
+        "act_schedule": send_schedule,
+        "act_status": send_status,
+        "act_chart": send_chart,
+        "act_settings": settings,
+        "act_sources": send_sources,
+    }
+    handler = actions.get(call.data)
+    if not handler:
+        return bot.answer_callback_query(call.id)
+    bot.answer_callback_query(call.id)
+    handler(SimpleNamespace(chat=call.message.chat, from_user=call.from_user))
+
+
 # Admin commands
+
+BROADCAST_ACTIONS = {
+    "change_group": "change_group",
+    "change_region": "change_region",
+    "check_sources": "check_sources",
+    "schedule": "act_schedule",
+    "status": "act_status",
+    "chart": "act_chart",
+    "settings": "act_settings",
+    "sources": "act_sources",
+}
+BUTTON_LINE_RE = re.compile(r"^\s*\[([^|\[\]]+?)\s*\|\s*([^\[\]]+?)\]\s*$")
+
+
+def parse_message_buttons(raw_text):
+    lines = raw_text.splitlines()
+    buttons = []
+    while lines:
+        if not lines[-1].strip():
+            lines.pop()
+            continue
+        match = BUTTON_LINE_RE.match(lines[-1])
+        if not match:
+            break
+        buttons.append((match.group(1).strip(), match.group(2).strip()))
+        lines.pop()
+
+    if not buttons:
+        return raw_text, None
+
+    body = "\n".join(lines).strip()
+    if not body:
+        raise ValueError("Додайте текст повідомлення перед кнопками.")
+
+    markup = types.InlineKeyboardMarkup()
+    for label, target in reversed(buttons):
+        if target.startswith(("https://", "http://", "tg://")):
+            if any(ch.isspace() for ch in target) or len(target.split("://", 1)[1]) == 0:
+                raise ValueError(f"Некоректне посилання кнопки: {target}")
+            markup.add(types.InlineKeyboardButton(label, url=target))
+        elif target in BROADCAST_ACTIONS:
+            markup.add(types.InlineKeyboardButton(label, callback_data=BROADCAST_ACTIONS[target]))
+        elif target.startswith("set_region_") and target.removeprefix("set_region_") in REGIONS_CONFIG:
+            markup.add(types.InlineKeyboardButton(label, callback_data=target))
+        elif target.startswith("set_group_") and target.removeprefix("set_group_") and len(target.encode("utf-8")) <= 64:
+            markup.add(types.InlineKeyboardButton(label, callback_data=target))
+        else:
+            raise ValueError(f"Невідома дія або посилання кнопки: {target}")
+    return body, markup
+
 
 @bot.message_handler(commands=['msg_id'])
 def admin_send_private(message):
@@ -1179,8 +1247,15 @@ def admin_send_private(message):
             bot.reply_to(message, "⚠️ Формат: `/msg_id ID_ЮЗЕРА Текст`", parse_mode="Markdown")
             return
         target_id = int(parts[1])
-        msg_text = parts[2]
-        bot.send_message(target_id, msg_text, parse_mode="HTML")
+        try:
+            msg_text, markup = parse_message_buttons(parts[2])
+        except ValueError as e:
+            bot.reply_to(message, f"⚠️ {e}")
+            return
+        kwargs = {"parse_mode": "HTML"}
+        if markup is not None:
+            kwargs["reply_markup"] = markup
+        bot.send_message(target_id, msg_text, **kwargs)
         bot.reply_to(message, f"✅ Відправлено `{target_id}`", parse_mode="Markdown")
     except Exception as e:
         bot.reply_to(message, f"❌ Помилка: {e}")
@@ -1205,11 +1280,15 @@ def send_help(message):
 /sources - джерела й перевірка графіка
 /help - показати команди
 
-Приклад: <code>/msg_id 123456789 Привіт!</code>"""
+Приклад: <code>/msg_id 123456789 Привіт!</code>
+
+Кнопки в кінці тексту (з нового рядка):
+<code>[Текст кнопки | https://...]</code> або <code>[Текст кнопки | дія]</code>
+Дії: <code>change_group</code>, <code>change_region</code>, <code>schedule</code>, <code>status</code>, <code>chart</code>, <code>settings</code>, <code>sources</code>, <code>check_sources</code>"""
 
     bot.reply_to(message, help_text, parse_mode="HTML")
 
-def run_broadcast(message, users, msg_text):
+def run_broadcast(message, users, msg_text, reply_markup=None):
     total = len(users)
     if not total:
         logger.info("Розсилка: немає отримувачів")
@@ -1219,10 +1298,13 @@ def run_broadcast(message, users, msg_text):
     logger.info("Розсилка 0/%d (0%%)", total)
     last_update = time.monotonic()
     success = blocked = failed = 0
+    send_kwargs = {"parse_mode": "HTML"}
+    if reply_markup is not None:
+        send_kwargs["reply_markup"] = reply_markup
 
     for done, (user_id, _, _) in enumerate(users, 1):
         try:
-            bot.send_message(user_id, msg_text, parse_mode="HTML")
+            bot.send_message(user_id, msg_text, **send_kwargs)
             success += 1
             time.sleep(1.05)
         except Exception as e:
@@ -1262,7 +1344,12 @@ def admin_send_broadcast(message):
         if len(parts) < 2:
             bot.reply_to(message, "⚠️ Формат: `/msg_all Текст`", parse_mode="Markdown")
             return
-        run_broadcast(message, db_get_all_users_with_groups(), parts[1])
+        try:
+            msg_text, markup = parse_message_buttons(parts[1])
+        except ValueError as e:
+            bot.reply_to(message, f"⚠️ {e}")
+            return
+        run_broadcast(message, db_get_all_users_with_groups(), msg_text, reply_markup=markup)
     except Exception as e:
         logger.error("Розсилку перервано: %s", type(e).__name__)
         bot.reply_to(message, f"❌ Помилка: {e}")
@@ -1277,12 +1364,17 @@ def admin_send_region_broadcast(message):
         if len(parts) < 3:
             bot.reply_to(message, "⚠️ Формат: `/msg_region ОБЛАСТЬ Текст`\nПриклад: `/msg_region ternopil Текст`", parse_mode="Markdown")
             return
-        region, msg_text = parts[1], parts[2]
+        region, raw_text = parts[1], parts[2]
         if region not in REGIONS_CONFIG:
             bot.reply_to(message, f"⚠️ Невідома область `{region}`.", parse_mode="Markdown")
             return
+        try:
+            msg_text, markup = parse_message_buttons(raw_text)
+        except ValueError as e:
+            bot.reply_to(message, f"⚠️ {e}")
+            return
         users = [u for u in db_get_all_users_with_groups() if u[1] == region]
-        run_broadcast(message, users, msg_text)
+        run_broadcast(message, users, msg_text, reply_markup=markup)
     except Exception as e:
         logger.error("Розсилку перервано: %s", type(e).__name__)
         bot.reply_to(message, f"❌ Помилка: {e}")
